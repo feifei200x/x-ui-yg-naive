@@ -17,6 +17,16 @@ sudo x-ui
 sudo x-ui check
 ```
 
+### 更新脚本和网页扩展（v1.3.3）
+
+运行 `sudo x-ui 6` 或 `sudo x-ui update`，也可打开菜单后输入 6。运行 `sudo x-ui version` 查看本机版本。网页系统状态页和终端显示当前安装的脚本版本。此操作不升级 Xray 或 NaiveProxy 核心。
+
+旧版如不支持直接传入数字，请先运行 `sudo x-ui` 再输入 6。若下载仍为旧版本，可用以下命令从 GitHub 内容接口更新已安装的面板。升级会短暂重启网页管理服务。
+
+```bash
+curl -fsSL -H 'Accept: application/vnd.github.raw+json' "https://api.github.com/repos/feifei200x/x-ui-yg-naive/contents/install.sh?ref=main&ts=$(date +%s)" -o install.sh && bash -n install.sh && sudo bash install.sh upgrade
+```
+
 ### 系统依赖检查（v1.3.0）
 
 安装和升级前自动检测系统环境。已安装的旧版可先选择菜单 6 更新，再用菜单 19 检查并补装。已下载新版脚本也可以直接执行以下命令。
