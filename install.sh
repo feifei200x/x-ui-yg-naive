@@ -538,6 +538,22 @@ async def route(r):
     h['Accept-Encoding']='identity'
     async with session.request(r.method,URL(target+internal+r.raw_path[len(base):],encoded=True),headers=h,data=await r.read(),allow_redirects=False) as res:
         data=await res.read()
+        if path==base+'assets/js/model/xray.js' and res.status==200:
+            # Normalize only share fields, never rewrite the stored inbound.
+            start=data.find(b'    genVmessLink(')
+            end=data.find(b'    async genLink(',start)
+            if 0<=start<end:
+                js=data[start:end]
+                for field in (b'this.stream.tls.server',b"this.stream.tls.settings[0]['serverName']"):
+                    js=js.replace(field,b'ygShareHost('+field+b')')
+                data=data[:start]+js+data[end:]+br"""
+function ygShareHost(value) {
+    if (typeof value !== 'string') return value;
+    return value.trim().replace(/^https?:\/\//i, '').replace(/^\/+|\/+$/g, '').trim();
+}
+"""
+        if res.content_type=='text/html':
+            data=data.replace(b'/assets/js/model/xray.js?',b'/assets/js/model/xray.js?sharefix=1&')
         if res.content_type=='text/html' and base!=internal:
             for prefix in (b'"',b"'",b'`'):
                 data=data.replace(prefix+internal.encode(),prefix+base.encode())
@@ -612,7 +628,8 @@ MANAGER
 <label id="copytext">正文<textarea name="body" maxlength="2000" rows="3">欢迎访问本站。</textarea></label>
 <label id="external">HTTPS 展示网址<input name="url" placeholder="https://example.org/"><small>反代仅适用于公开静态站点，不转发 Cookie。仅使用获得授权的站点。外站禁止嵌入时请选择跳转。</small></label>
 <div class="bar"><label><input type="checkbox" name="enabled" checked> 启用节点</label><button type="button" onclick="modal.close()">取消</button><button class="primary">保存并应用</button></div></form></dialog>
-<dialog id="shareBox"><h2>客户端链接</h2><p>包含密码，请妥善保管。</p><textarea id="link" readonly rows="4"></textarea><button onclick="navigator.clipboard.writeText(link.value).then(()=>this.textContent='已复制').catch(()=>link.select())">复制链接</button><button onclick="shareBox.close()">关闭</button></dialog></main>
+<dialog id="shareBox"><h2>节点分享</h2><canvas id="shareQr" hidden style="max-width:100%;height:auto;margin:auto"></canvas><small id="qrStatus"></small><p>包含密码，请妥善保管。</p><textarea id="link" readonly rows="4"></textarea><button onclick="navigator.clipboard.writeText(link.value).then(()=>this.textContent='已复制').catch(()=>link.select())">复制链接</button><button onclick="shareBox.close()">关闭</button></dialog></main>
+<script src="../assets/qrcode/qrious.min.js"></script>
 <script>
 const f=document.querySelector('#form'),el=f.elements,modal=document.querySelector('#modal'),rows=document.querySelector('#rows'),link=document.querySelector('#link'),shareBox=document.querySelector('#shareBox')
 let current=''
@@ -652,7 +669,13 @@ async function refresh(){
  if(op==='delete'&&!confirm('删除 '+n.host+':'+n.port+'？'))return
  b.disabled=true
  const d=await api(op,{id:n.id})
- if(op==='share'){link.value=d.link;shareBox.showModal();return}
+ if(op==='share'){link.value=d.link;shareBox.showModal()
+ const canvas=document.querySelector('#shareQr'),status=document.querySelector('#qrStatus')
+ try{
+ new QRious({element:canvas,value:d.link,size:300,padding:18,level:'M'})
+ canvas.hidden=false;status.textContent=''
+ }catch{canvas.hidden=true;status.textContent='二维码生成失败，请复制下方链接'}
+ return}
  await refresh()
  }catch(e){alert(e.message)}finally{b.disabled=false}
  }
@@ -660,7 +683,7 @@ async function refresh(){
  }
  }catch(e){document.querySelector('#notice').textContent=e.message}
 }
-shareBox.onclose=()=>{link.value='';shareBox.querySelector('button').textContent='复制链接'}
+shareBox.onclose=()=>{const qr=document.querySelector('#shareQr');qr.hidden=true;qr.width=qr.width;link.value='';shareBox.querySelector('button').textContent='复制链接'}
 f.onsubmit=async e=>{
  e.preventDefault();const b=f.querySelector('.primary');b.disabled=true
  try{await api('save',{...Object.fromEntries(new FormData(f)),id:current,enabled:el.enabled.checked});modal.close();await refresh()}
