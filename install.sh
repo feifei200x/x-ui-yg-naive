@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # x-ui-yg + NaiveProxy | feifei200x
-readonly SCRIPT_VERSION=1.3.1
+readonly SCRIPT_VERSION=1.3.2
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -1414,7 +1414,35 @@ manage(){
    systemctl daemon-reload; systemctl start x-ui yg-naive;return 1
  fi
 }
+update_panel(){
+ local latest="$tmp/latest" line next
+ [[ -s $conf/settings ]] || { echo '尚未安装，请先选择菜单 1';return 1; }
+ if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]];then ensure_dependencies;fi
+ echo "当前脚本 V$SCRIPT_VERSION，正在检查 GitHub 主分支"
+ curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 --proto '=https' --proto-redir '=https' \
+   -H 'Cache-Control: no-cache' "$url?update=$(date +%s)" -o "$latest"
+ bash -n "$latest"
+ line=$(grep -E '^readonly SCRIPT_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "$latest") || {
+   echo '下载内容缺少有效脚本版本，停止更新';return 1
+ }
+ next=${line#*=}
+ [[ $next != *$'\n'* ]] || { echo '版本信息重复';return 1; }
+ echo "下载版本 V$next"
+ if ! printf '%s\n' "$SCRIPT_VERSION" "$next" | LC_ALL=C sort -V -C; then
+   echo '下载版本低于当前版本，已阻止降级，请稍后重试';return 1
+ fi
+ if cmp -s "$latest" /usr/bin/x-ui && grep -Fxq "SCRIPT_VERSION = b\"V$next\"" "$home/manager.py" && systemctl is-active --quiet yg-naive;then
+   echo "脚本与网页扩展已是 V$next，无需重启";return 0
+ fi
+ bash "$latest" upgrade
+ cmp -s "$latest" /usr/bin/x-ui && grep -Fxq "SCRIPT_VERSION = b\"V$next\"" "$home/manager.py" || {
+   echo '更新后脚本与网页扩展版本不一致，请检查安装日志';return 1
+ }
+ echo "更新成功，脚本与网页扩展 V$next"
+}
 case ${1:-menu} in
+ 6|update) update_panel;exit;;
+ version|--version) echo "X-ui-yg: V$SCRIPT_VERSION";exit;;
  deps) ensure_dependencies;exit;;
  deps-check) ensure_dependencies check;exit;;
  install) install_yg;exit;;
@@ -1474,7 +1502,7 @@ case "$answer" in
   systemctl daemon-reload; echo "保留 Certbot 和备份 $b";;
  4) manage;;
  5) read -rp '1 启动  2 停止  3 重启 ' a;case "$a" in 1) systemctl start x-ui yg-naive;;2) systemctl stop yg-naive x-ui;;3) systemctl restart x-ui yg-naive;;esac;;
- 6) if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]];then ensure_dependencies;fi; curl -fsSL "$url" -o "$tmp/latest";bash -n "$tmp/latest";bash "$tmp/latest" upgrade;;
+ 6) update_panel;;
  7) subscriptions;;
  8) journalctl -u x-ui -u yg-naive -n 60 --no-pager;;
  9) read -rp '将修改系统 TCP 拥塞控制和默认队列，继续？[y/N] ' a
