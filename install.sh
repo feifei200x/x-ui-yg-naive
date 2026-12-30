@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# x-ui-yg + NaiveProxy | feifei200x | v1.2.1
+# x-ui-yg + NaiveProxy | feifei200x | v1.2.2
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -613,14 +613,34 @@ def validate_entry(v):
     crt=v['webCertFile']
     check(subprocess.run(['openssl','verify','-purpose','sslserver','-verify_hostname',host,'-untrusted',crt,crt],stdout=-3,stderr=-3,timeout=5).returncode==0,'证书不受信任、已过期或域名不匹配')
     return ctx
+def panel_hosts(addr):
+    if addr:
+        return [addr]
+    hosts=['0.0.0.0']
+    if socket.has_ipv6:
+        try:
+            with socket.socket(socket.AF_INET6) as probe:
+                probe.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+                probe.bind(('::',0))
+        except OSError:
+            return hosts
+        hosts.append('::')
+    return hosts
+
 def preflight(v):
     validate_entry(v)
-    ip=v['webListen'] or '0.0.0.0'
-    if v['webPort']==current['webPort'] and ip==(current['webListen'] or '0.0.0.0'):return
-    try:
-        with socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET) as sock:
-            sock.bind((ip,0 if v['webPort']==current['webPort'] else v['webPort']))
-    except OSError:raise ValueError('监听 IP 不属于本机或端口已占用')
+    same_port=v['webPort']==current['webPort']
+    if same_port and v['webListen']==current['webListen']:return
+    active=panel_hosts(current['webListen']) if same_port else []
+    for ip in panel_hosts(v['webListen']):
+        ipv6=':' in ip
+        # The running panel may already own this address family.
+        overlap=any((':' in old)==ipv6 for old in active)
+        try:
+            with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET) as sock:
+                if ipv6:sock.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+                sock.bind((ip,0 if overlap else v['webPort']))
+        except OSError:raise ValueError('监听 IP 不属于本机或端口已占用')
 def choose_entry():
     global current,base,port,authority,origin,trying
     current=load_entry(live,initial)
@@ -1042,7 +1062,7 @@ if __name__=='__main__':
     app.on_cleanup.append(close)
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(current['webCertFile'],current['webKeyFile'],password=lambda:'')
-    web.run_app(app,host=current['webListen'] or '0.0.0.0',port=int(port),ssl_context=ctx,access_log=None)
+    web.run_app(app,host=panel_hosts(current['webListen']),port=int(port),ssl_context=ctx,access_log=None)
 
 MANAGER
  cat > "$tmp/ui.html" <<'UIHTML'
