@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# x-ui-yg + NaiveProxy | feifei200x | v1.2.2
+# x-ui-yg + NaiveProxy | feifei200x | v1.3.0
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -48,7 +48,7 @@ certs(){
    certbot certonly --standalone -n --agree-tos --register-unsafely-without-email --keep-until-expiring --cert-name "$domain" -d "$domain"
  fi
  openssl verify -purpose sslserver -verify_hostname "$domain" -untrusted "$live/fullchain.pem" "$live/fullchain.pem"
- python3 -I -c 'import ssl,sys; ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(*sys.argv[1:])' "$live/fullchain.pem" "$live/privkey.pem"
+ /usr/bin/python3 -I -c 'import ssl,sys; ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(*sys.argv[1:])' "$live/fullchain.pem" "$live/privkey.pem"
  if ! cmp -s "$live/fullchain.pem" "$conf/certs/$domain.crt" || ! cmp -s "$live/privkey.pem" "$conf/certs/$domain.key";then
    install -m640 -g ygncert "$live/fullchain.pem" "$conf/certs/$domain.crt"
    install -m640 -g ygncert "$live/privkey.pem" "$conf/certs/$domain.key"
@@ -77,7 +77,7 @@ credentials(){
 }
 configure(){
  printf '%s %s %s %s\n' "$domain" "$port" "$path" "$inner" > "$conf/settings"
- python3 -I - "$db" "$inner" "$path" "${user:-}" "$home/template.json" 3<<<"${pass:-}" <<'PY'
+ /usr/bin/python3 -I - "$db" "$inner" "$path" "${user:-}" "$home/template.json" 3<<<"${pass:-}" <<'PY'
 import os,sqlite3,sys,json
 db,port,path,user,tpl=sys.argv[1:]
 c=sqlite3.connect(db)
@@ -165,10 +165,77 @@ white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 white "x-ui-yg脚本快捷方式：x-ui"
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 
 }
-install_dependencies(){
- local distro opts_dir
- local -a opts=(-o Acquire::Retries=2)
+# Check the same Python interpreter and isolated imports used by the services.
+scan_dependencies(){
+ local pair cmd pkg
+ local -A needed=()
+ local -a commands=(
+   curl:curl openssl:openssl certbot:certbot qrencode:qrencode
+   tar:tar gzip:gzip cmp:diffutils grep:grep sha256sum:coreutils
+   getent:libc-bin groupadd:passwd useradd:passwd runuser:util-linux
+   systemctl:systemd journalctl:systemd hostname:hostname
+   pgrep:procps sysctl:procps modprobe:kmod git:git
+ )
+ for pair in "${commands[@]}"; do
+   cmd=${pair%:*}; pkg=${pair#*:}
+   if ! command -v "$cmd" >/dev/null; then
+     echo "缺少命令 $cmd，需安装 $pkg"
+     needed[$pkg]=1
+   fi
+ done
+ if ! systemctl cat certbot.timer >/dev/null 2>&1;then
+   echo '未检测到系统 Certbot 自动续期定时器'
+   needed[certbot]=1
+ fi
+ if [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+   echo '缺少系统 CA 证书包'
+   needed[ca-certificates]=1
+ fi
+ if ! /usr/bin/python3 -I -c 'import sys,asyncio,ssl,socket,sqlite3,zipfile,zlib,hashlib,urllib.request,ipaddress,py_compile,concurrent.futures,subprocess,secrets;sys.exit(sys.version_info < (3,9))' 2>/dev/null; then
+   echo '缺少系统 Python 3.9+ 或所需标准库'
+   needed[python3]=1
+   needed[libpython3-stdlib]=1
+ fi
+ if ! /usr/bin/python3 -I -c 'from yarl import URL' 2>/dev/null; then
+   echo '缺少 Python 模块 yarl 或导入失败'
+   needed[python3-yarl]=1
+ fi
+ if ! /usr/bin/python3 -I -c 'from aiohttp import web, ClientSession, DummyCookieJar' 2>/dev/null; then
+   echo '缺少 Python 模块 aiohttp 或导入失败'
+   needed[python3-aiohttp]=1
+ fi
+ missing=("${!needed[@]}")
+}
+ensure_dependencies(){
+ local -a missing=()
+ local distro
+ [[ -r /etc/os-release ]] || { echo '无法识别操作系统';return 1; }
  distro=$( . /etc/os-release; printf '%s:%s' "$ID" "${VERSION_ID:-}" )
+ echo "正在检查 $distro 系统依赖，架构 $(uname -m)"
+ case $(uname -m) in x86_64|aarch64) ;; *) echo '仅支持 amd64 与 arm64';return 1;; esac
+ [[ -d /run/systemd/system ]] || { echo '需要以 systemd 启动的系统，无法通过补装软件包切换 PID 1';return 1; }
+ scan_dependencies
+ if (( ${#missing[@]} )); then
+   echo "缺少或不可用的软件包：${missing[*]}"
+   if [[ ${1:-} == check ]];then return 1;fi
+   command -v apt-get >/dev/null || { echo '缺少 apt-get，无法自动安装';return 1; }
+   install_dependencies "$distro" "${missing[@]}"
+   hash -r
+   if [[ " ${missing[*]} " == *" certbot "* ]];then systemctl daemon-reload;fi
+   scan_dependencies
+   if (( ${#missing[@]} ));then
+     echo "复检失败：${missing[*]}。请检查系统 Python、软件包完整性及命令路径。"
+     return 1
+   fi
+ fi
+ systemctl show --property=Version --value >/dev/null || { echo '无法连接 systemd';return 1; }
+ certbot --version >/dev/null || { echo 'Certbot 无法运行，请检查系统软件包';return 1; }
+ echo '系统功能、命令及 Python 模块检查通过'
+}
+install_dependencies(){
+ local distro=$1 opts_dir
+ shift
+ local -a opts=(-o Acquire::Retries=2)
  if [[ $distro == debian:11 ]];then
   echo 'Debian 11 已结束 LTS。本次仅用 Debian 官方签名归档安装依赖，不修改系统源。'
   opts_dir="$tmp/bullseye"
@@ -183,10 +250,17 @@ SOURCES
          -o "Dir::State::lists=$opts_dir/lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
          -o Acquire::https::Timeout=45 -o Acquire::Languages=none -o APT::Update::Error-Mode=any)
  fi
- apt-get "${opts[@]}" update
- apt-get "${opts[@]}" install -y --no-install-recommends curl ca-certificates python3 python3-aiohttp openssl certbot qrencode
+ local -x DEBIAN_FRONTEND=noninteractive
+ # Run APT hooks with normal file permissions, not the installer's private umask.
+ (
+   umask 022
+   apt-get "${opts[@]}" -o DPkg::Lock::Timeout=90 update || { echo 'APT 索引刷新失败，请检查网络及软件源';exit 1; }
+   apt-get "${opts[@]}" -o DPkg::Lock::Timeout=90 install -y --no-install-recommends --no-remove "$@" || {
+     echo '依赖安装失败。Ubuntu 请检查当前发行版的 main、universe 软件源及 APT 报错。'
+     exit 1
+   }
+ )
  chmod 700 "$tmp"
- /usr/bin/python3 -I -c 'import aiohttp, yarl'
 }
 install_yg(){
  [[ -d /run/systemd/system ]] || { echo '需要 systemd';exit 1; }
@@ -196,14 +270,12 @@ install_yg(){
  aarch64) arch=arm64;yh=a2272fc9a84a32f6e1442f3926e575df2f3588566b7cfa4b3b32c488ef037d2b;ch=e17517d2410e3667c16155f5e628b858d3e0ac49cc0abb8f234b65fd98387afd;;
  *) echo '仅支持 amd64 与 arm64';exit 1;;
  esac
- if ! /usr/bin/python3 -I -c 'import aiohttp, yarl' 2>/dev/null || ! command -v openssl >/dev/null || ! command -v curl >/dev/null || ! command -v certbot >/dev/null || ! command -v qrencode >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]];then
-  install_dependencies
- fi
+ ensure_dependencies
  read -rp '面板域名（不含协议和端口） ' domain;checkdomain
  port=19885;path=$(openssl rand -hex 6);inner=17501
  askentry
  credentials
- python3 -I - "$port" "$inner" <<'PY'
+ /usr/bin/python3 -I - "$port" "$inner" <<'PY'
 import socket,sys
 for p in sys.argv[1:]:
  with socket.socket() as s:s.bind(('',int(p)))
@@ -1267,12 +1339,12 @@ def subscription(fmt):
 
 for fmt in ('base64','sing','clash'):Path(out,fmt).write_text(subscription(fmt))
 SUBPY
- python3 -m py_compile "$tmp/manager.py" "$tmp/export.py"
+ /usr/bin/python3 -I -m py_compile "$tmp/manager.py" "$tmp/export.py"
  install -m644 "$tmp/manager.py" "$tmp/ui.html" "$tmp/template.json" "$tmp/export.py" "$home/"
  id ygbuild >/dev/null 2>&1 || useradd -r -U -M -d /var/cache/yg-build -s /usr/sbin/nologin ygbuild
  install -d -m755 -o ygbuild -g ygbuild /var/cache/yg-build
  install -d -m755 /var/lib/yg-maint
- python3 -m py_compile "$tmp/maint.py"
+ /usr/bin/python3 -I -m py_compile "$tmp/maint.py"
  install -m644 "$tmp/maint.py" "$tmp/maint.html" "$home/"
  cat >/etc/systemd/system/yg-maint.service <<'UNIT'
 [Unit]
@@ -1296,7 +1368,7 @@ UNIT
 }
 subscriptions(){
  readconf
- python3 -I "$home/export.py" "$domain" "$tmp"
+ /usr/bin/python3 -I "$home/export.py" "$domain" "$tmp"
  install -d -m750 -g ygnaive "$conf/sub"
  if [[ ! -s $conf/sub/token ]];then openssl rand -hex 24 > "$tmp/token"; install -m640 -g ygnaive "$tmp/token" "$conf/sub/token";fi
  for fmt in base64 clash sing;do
@@ -1338,11 +1410,13 @@ manage(){
  fi
 }
 case ${1:-menu} in
+ deps) ensure_dependencies;exit;;
+ deps-check) ensure_dependencies check;exit;;
  install) install_yg;exit;;
  cert) readconf;certs;exit;;
  check) readconf;health;exit;;
  upgrade)
-   readconf; resources; install -m755 "$self" /usr/bin/x-ui.new; mv -f /usr/bin/x-ui.new /usr/bin/x-ui
+   ensure_dependencies; readconf; resources; install -m755 "$self" /usr/bin/x-ui.new; mv -f /usr/bin/x-ui.new /usr/bin/x-ui
    systemctl restart yg-naive;health;exit;;
  menu) ;;
  *) exit 2;;
@@ -1365,16 +1439,20 @@ green '15. 检查及升级 Xray 核心'
 green '16. 编译升级 NaiveProxy 核心与 Go'
 green '17. 一键检查并升级全部核心'
 green '18. 核心备份、回退及配置验证'
+green '19. 检查系统依赖并自动补装'
 green ' 0. 退出脚本'
 white '~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~'
-echo "系统 $(. /etc/os-release; echo "$PRETTY_NAME")  架构 $(uname -m)  TCP $(sysctl -n net.ipv4.tcp_congestion_control)"
-echo "本机地址 $(hostname -I)"
+echo "系统 $(. /etc/os-release; echo "$PRETTY_NAME")  架构 $(uname -m)  TCP $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)"
+echo "本机地址 $(hostname -I 2>/dev/null || echo 未知)"
 if [[ -s $conf/settings ]];then
- readconf
+ if ! readconf 2>/dev/null;then
+   echo "无法读取当前入口，请先选择 19 检查依赖，或检查配置文件"
+ else
  echo "x-ui 状态 $(systemctl is-active x-ui)   自启 $(systemctl is-enabled x-ui)  NaiveProxy 管理 $(systemctl is-active yg-naive)"
  echo "Xray $(pgrep -u ygcore -f 'bin/xray-linux-' >/dev/null && echo 运行中 || echo 未运行)"
  echo "登录地址 https://$domain:$port/$path/"
  echo "NaiveProxy https://$domain:$port/$path/xui/naive"
+ fi
 else echo 'x-ui 未安装';fi
 read -rp '请输入菜单编号 ' answer
 case "$answer" in
@@ -1391,16 +1469,16 @@ case "$answer" in
   systemctl daemon-reload; echo "保留 Certbot 和备份 $b";;
  4) manage;;
  5) read -rp '1 启动  2 停止  3 重启 ' a;case "$a" in 1) systemctl start x-ui yg-naive;;2) systemctl stop yg-naive x-ui;;3) systemctl restart x-ui yg-naive;;esac;;
- 6) curl -fsSL "$url" -o "$tmp/latest";bash -n "$tmp/latest";bash "$tmp/latest" upgrade;;
+ 6) if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]];then ensure_dependencies;fi; curl -fsSL "$url" -o "$tmp/latest";bash -n "$tmp/latest";bash "$tmp/latest" upgrade;;
  7) subscriptions;;
  8) journalctl -u x-ui -u yg-naive -n 60 --no-pager;;
  9) read -rp '将修改系统 TCP 拥塞控制和默认队列，继续？[y/N] ' a
    if [[ $a == y ]];then modprobe tcp_bbr; printf '%s\n' net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr > /etc/sysctl.d/91-xui-yg-bbr.conf;sysctl -p /etc/sysctl.d/91-xui-yg-bbr.conf;fi;;
  10) readconf;certs;certbot certificates --cert-name "$domain"
      read -rp '1 续期演练  2 检查并续期  回车退出 ' choice
-     case "$choice" in 1) python3 -I "$home/maint.py" test;;2) python3 -I "$home/maint.py" renew;;esac;;
+     case "$choice" in 1) /usr/bin/python3 -I "$home/maint.py" test;;2) /usr/bin/python3 -I "$home/maint.py" renew;;esac;;
  15|16|17|18)
-    ctl(){ python3 -I "$home/maint.py" "$@"; }
+    ctl(){ /usr/bin/python3 -I "$home/maint.py" "$@"; }
     ctl check
     version=
     case "$answer" in
@@ -1416,6 +1494,7 @@ case "$answer" in
 
  13) exec bash "$self";;
  14) echo 'https://github.com/feifei200x/x-ui-yg-naive  |  上游 https://github.com/yonggekkk/x-ui-yg';;
+ 19) ensure_dependencies;;
  0) exit;;
  *) echo '无效编号';exit 2;;
 esac
