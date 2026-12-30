@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# x-ui-yg + NaiveProxy | feifei200x | v1.1
+# x-ui-yg + NaiveProxy | feifei200x | v1.2
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -676,7 +676,82 @@ async def settings_api(r,action):
             return result(False,'无法保存或应用设置：'+str(exc)[:160])
 
 
+PROTOCOLS={'dual':'h1 h2 h3','h2':'h1 h2','h3':'h3'}
+probe_token=secrets.token_hex(16)
+
+def listening(i,p):
+    result={'tcp':False,'udp':False}
+    if not running(i):return result
+    proc=Path('/proc')/str(processes[i].pid)
+    try:
+        sockets=set()
+        for fd in (proc/'fd').iterdir():
+            try:sockets.add(os.readlink(fd))
+            except OSError:pass
+        for proto,state in [('tcp','0A'),('udp','07')]:
+            for suffix in ('','6'):
+                f=proc/'net'/(proto+suffix)
+                if not f.exists():continue
+                for line in f.read_text().splitlines()[1:]:
+                    a=line.split()
+                    if len(a)>9 and a[3]==state and int(a[1].split(':')[-1],16)==p and 'socket:['+a[9]+']' in sockets:
+                        result[proto]=True
+                        break
+    except OSError:return dict(tcp=None,udp=None)
+    return result
+
+async def http3check(i,d):
+    import tempfile
+    validate(d)
+    p,h=d['port'],d['host']
+    if d.get('transport')=='h2':return '未启用 H3'
+    if not running(i):return '节点未运行'
+    if listening(i,p)['udp'] is False:return '未检测到 UDP 监听'
+    uri='/'+probe_token
+    def probe():
+        def call(*args):
+            return subprocess.run(['curl','-q','-s','--noproxy','*','--max-time','4','-o','/dev/null','-w','%{http_code}',*args],capture_output=True,timeout=6).stdout==b'204'
+        if b'HTTP3' in subprocess.check_output(['curl','-V'],timeout=3):
+            return call('--http3-only','--resolve',f'{h}:{p}:127.0.0.1',f'https://{h}:{p}{uri}')
+        # On distributions without HTTP/3 curl, Caddy makes the QUIC request.
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            sock=Path(tmp)/'probe.sock'
+            cfg=Path(tmp)/'Caddyfile'
+            cfg.write_text(f'''{{
+ admin off
+ persist_config off
+ auto_https off
+}}
+http:// {{
+ bind unix/{sock}
+ reverse_proxy https://127.0.0.1:{p} {{
+  header_up Host {h}
+  transport http {{
+   versions 3
+   tls_server_name {h}
+  }}
+ }}
+}}
+''')
+            import time
+            proc=subprocess.Popen([CADDY,'run','--config',str(cfg)],stdout=-3,stderr=-3)
+            try:
+                for _ in range(40):
+                    if proc.poll() is not None:return False
+                    if sock.exists():return call('--unix-socket',str(sock),'http://localhost'+uri)
+                    time.sleep(.05)
+                return False
+            finally:
+                proc.terminate()
+                try:proc.wait(2)
+                except subprocess.TimeoutExpired:proc.kill();proc.wait()
+    try:ok=await asyncio.to_thread(probe)
+    except (OSError,subprocess.SubprocessError):return '检测工具不可用'
+    return '本机 H3 握手及请求通过' if ok else '本机 H3 未通过，请检查证书及服务'
+
+
 def validate(d):
+    check(d.get('transport','dual') in PROTOCOLS,'传输协议无效')
     check(re.fullmatch(domain,d['host']),'请填写有效域名')
     check(1<=d['port']<=65535 and d['port'] not in (80,int(port),urlsplit(target).port),'端口无效或已保留')
     check(re.fullmatch(r'[A-Za-z0-9_.-]{1,48}',d['user']),'用户名限英文、数字、点、横线和下划线')
@@ -727,11 +802,15 @@ def render(i,d):
     config=DATA/(i+'.Caddyfile')
     config.write_text(f'''{{
     admin off
+    servers {{
+        protocols {PROTOCOLS[d.get('transport','dual')]}
+    }}
     auto_https {'off' if tls else 'disable_redirects'}
 }}
 https://:{p}, https://{h}:{p} {{
     {tls}
     route {{
+        respond /{probe_token} 204
         forward_proxy {{
             basic_auth {d['user']} {d['password']}
             hide_ip
@@ -780,15 +859,22 @@ async def change(req):
         op=a['op']
         i=a.get('id','')
         old=nodes.get(i)
+        if op=='probe' and old:
+            return {'message':await http3check(i,old)}
         if op!='list':
             check(op in ('save','toggle','delete','share','restart') and (old or (not i and op=='save')),'操作无效')
             if op=='share':
                 link='naive+https://{}:{}@{}:{}'.format(quote(old['user'],safe=''),quote(old['password'],safe=''),old['host'],old['port'])
-                return {'link':link}
+                mode=old.get('transport','dual')
+                links={}
+                if mode!='h3':links['h2']=link
+                if mode!='h2':links['h3']=link.replace('naive+https://','naive+quic://',1)
+                return {'link':next(iter(links.values())),'links':links}
             i=i or secrets.token_hex(10)
             d=dict(old or {})
             if op=='save':
                 d.update({k:str(a[k]).strip() for k in ('host','user','title','body','mode','url','tls')})
+                d['transport']=str(a.get('transport',d.get('transport','dual')))
                 d.update(port=int(a['port']),password=a.get('password') or d.get('password') or secrets.token_urlsafe(21),enabled=bool(a['enabled']))
                 validate(d)
                 check(all(k==i or x['port']!=d['port'] for k,x in nodes.items()),'节点端口重复')
@@ -807,7 +893,7 @@ async def change(req):
                 raise
             nodes.clear()
             nodes.update(new)
-        return {'nodes':[dict({k:v for k,v in x.items() if k!='password'},id=i,running=running(i)) for i,x in nodes.items()]}
+        return {'nodes':[dict({k:v for k,v in x.items() if k!='password'},id=i,running=running(i),listeners=listening(i,x['port'])) for i,x in nodes.items()]}
 
 async def route(r):
     if r.headers.get("Host")!=authority: raise web.HTTPForbidden()
@@ -940,25 +1026,48 @@ MANAGER
 <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NaiveProxy · x-ui-yg</title>
 <style>
-*{box-sizing:border-box}body{margin:0;color:#142942;background:#f2f5f9;font:15px/1.6 system-ui}header{background:#001529;padding:18px 5%;color:white}a{color:inherit;text-decoration:none}main{max-width:1180px;margin:40px auto;padding:0 4%}section,dialog{border:none;background:white;border-radius:12px;padding:20px;box-shadow:0 4px 18px #1429420b}section{overflow:auto}dialog{width:min(94%,600px);max-height:92vh;color:inherit}dialog::backdrop{background:#00152980}h1,h2{margin:8px 0}small,p{color:#60748b}button,input,textarea,select{font:inherit;padding:7px 12px;border:1px solid #d6e0ea;border-radius:6px;background:white;color:inherit}button{cursor:pointer;color:#1668bb;margin:3px}button:hover{background:#e5f3ff}.primary,.primary:hover{color:white;background:#1677ff}input,select,textarea{width:100%;margin:4px 0 10px}input[type=checkbox]{width:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}td,th{text-align:left;padding:14px 8px;border-bottom:1px solid #ecf0f3}th{color:#60748b}.bar{display:flex;align-items:center;justify-content:space-between;gap:14px}.bar>*{flex:1}.bar button{flex:none}.danger{color:#c53434}#notice{color:#9e4c04}
+*{box-sizing:border-box}body{margin:0;color:#142942;background:#f2f5f9;font:15px/1.6 system-ui}header{background:#001529;padding:18px 5%;color:white}a{color:inherit;text-decoration:none}main{max-width:1180px;margin:40px auto;padding:0 4%}section,dialog{border:none;background:white;border-radius:12px;padding:20px;box-shadow:0 4px 18px #1429420b}section{overflow:auto}dialog{width:min(94%,600px);max-height:92vh;color:inherit}dialog::backdrop{background:#00152980}h1,h2{margin:8px 0}small,p{color:#60748b}button,input,textarea,select{font:inherit;padding:7px 12px;border:1px solid #d6e0ea;border-radius:6px;background:white;color:inherit}button{cursor:pointer;color:#1668bb;margin:3px}button:hover{background:#e5f3ff}.primary,.primary:hover{color:white;background:#1677ff}input,select,textarea{width:100%;margin:4px 0 10px}input[type=checkbox]{width:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}td,th{text-align:left;padding:14px 8px;border-bottom:1px solid #ecf0f3}th{color:#60748b}.bar{display:flex;align-items:center;justify-content:space-between;gap:14px}.bar>*{flex:1}.bar button{flex:none}.danger{color:#c53434}#notice{color:#9e4c04}td:nth-child(5){white-space:pre-line}td:last-child{white-space:normal;min-width:175px}
+#shareBox{width:min(94%,720px)}#shares{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr));gap:16px}
+#shares div{padding:14px;border:1px solid #d6e0ea;border-radius:10px;text-align:center;min-width:0}#shares canvas{display:block;width:min(100%,242px);height:auto;margin:8px auto}#shares textarea{font-size:13px;overflow-wrap:anywhere}
 </style>
 <header><a href="inbounds">← x-ui-yg　/　节点列表</a>　　NaiveProxy</header>
 <main><div class="bar"><h1>NaiveProxy</h1><button onclick="refresh()">刷新</button><button class="primary" onclick="edit()">＋ 添加节点</button></div>
-<p>使用独立 Caddy 服务。每个节点独占一个端口，启用后请确认域名解析、证书与防火墙。</p>
-<section><table><thead><tr><th>节点地址</th><th>用户</th><th>运行状态</th><th>展示网页</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table><p id="notice"></p></section>
+<p>H2 使用 TCP，H3 使用 UDP。双协议请同时放行同一端口的 TCP 和 UDP。本机检测不代表公网连通。</p>
+<section><table><thead><tr><th>节点地址</th><th>用户</th><th>传输协议</th><th>运行状态</th><th>端口检测</th><th>展示网页</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table><p id="notice"></p></section>
 <dialog id="modal"><form id="form"><h2 id="heading"></h2>
 <div class="bar"><label>域名<input name="host" required placeholder="node.example.org"></label><label>端口<input name="port" type="number" min="1" max="65535" required value="443"></label></div>
 <div class="bar"><label>用户名<input name="user" required autocomplete="off"></label><label>密码<input name="password" type="password" autocomplete="new-password" placeholder="新增留空自动生成，编辑留空保留"></label></div>
+<label>传输协议<select name="transport"><option value="dual">H2 + H3 双协议（推荐）</option><option value="h2">HTTP/2（H2 · TCP）</option><option value="h3">HTTP/3（H3 · QUIC / UDP）</option></select></label>
+<small>仅 H3 时普通浏览器可能无法直接预览展示站。建议使用已有证书。</small>
 <label>证书<select name="tls"><option value="auto">自动申请（建议使用 443）</option><option value="files">已有证书 /etc/xui-naive/certs/域名.crt 和 .key</option></select></label>
 <label>伪装展示网页<select name="mode" onchange="fields()"><option value="local">本地自定义页面</option><option value="mirror">HTTPS 反向代理（仅根地址）</option><option value="frame">嵌入外站，保留当前网址</option><option value="redirect">302 跳转到外站</option></select></label>
 <label>页面标题<input name="title" value="Welcome" maxlength="80" required></label>
 <label id="copytext">正文<textarea name="body" maxlength="2000" rows="3">欢迎访问本站。</textarea></label>
 <label id="external">HTTPS 展示网址<input name="url" placeholder="https://example.org/"><small>反代仅适用于公开静态站点，不转发 Cookie。仅使用获得授权的站点。外站禁止嵌入时请选择跳转。</small></label>
 <div class="bar"><label><input type="checkbox" name="enabled" checked> 启用节点</label><button type="button" onclick="modal.close()">取消</button><button class="primary">保存并应用</button></div></form></dialog>
-<dialog id="shareBox"><h2>节点分享</h2><canvas id="shareQr" hidden style="max-width:100%;height:auto;margin:auto"></canvas><small id="qrStatus"></small><p>包含密码，请妥善保管。</p><textarea id="link" readonly rows="4"></textarea><button onclick="navigator.clipboard.writeText(link.value).then(()=>this.textContent='已复制').catch(()=>link.select())">复制链接</button><button onclick="shareBox.close()">关闭</button></dialog></main>
+<dialog id="shareBox"><div class="bar"><h2>节点分享</h2><button onclick="shareBox.close()">关闭</button></div><p>二维码和链接包含密码，请妥善保管。请使用支持对应协议的客户端。</p><div id="shares"></div></dialog></main>
 <script src="../assets/qrcode/qrious.min.js"></script>
 <script>
-const f=document.querySelector('#form'),el=f.elements,modal=document.querySelector('#modal'),rows=document.querySelector('#rows'),link=document.querySelector('#link'),shareBox=document.querySelector('#shareBox')
+const f=document.querySelector('#form'),el=f.elements,modal=document.querySelector('#modal'),rows=document.querySelector('#rows'),shareBox=document.querySelector('#shareBox')
+function showShares(links){
+ const panel=document.querySelector('#shares')
+ panel.replaceChildren()
+ for(const [kind,value] of Object.entries(links)){
+ const box=document.createElement('div'),label=document.createElement('strong'),canvas=document.createElement('canvas'),field=document.createElement('textarea'),copy=document.createElement('button')
+ const name=kind.toUpperCase()
+ label.textContent=name+(kind==='h2'?' · HTTPS / TCP':' · QUIC / UDP')
+ field.value=value;field.readOnly=true;field.rows=4;field.spellcheck=false;field.onclick=()=>field.select()
+ copy.textContent='复制 '+name+' 链接'
+ copy.onclick=async()=>{try{await navigator.clipboard.writeText(value);copy.textContent='已复制 '+name}catch{field.select();copy.textContent='已选中，请手动复制'}}
+ box.append(label,canvas,field,copy);panel.append(box)
+ try{new QRious({element:canvas,value,size:420,padding:24,level:'M'})}
+ catch{canvas.replaceWith('二维码生成失败，请复制链接')}
+ }
+ shareBox.showModal()
+}
+shareBox.onclose=()=>document.querySelector('#shares').replaceChildren()
+function socketLabel(type,state){return type+(state==null?' 未知':state?' 已监听':' 未监听')}
+
 let current=''
 async function api(op,args={}){
  const res=await fetch(location.pathname+'/api',{method:'POST',headers:{'Content-Type':'application/json','X-Naive':'1'},body:JSON.stringify({...args,op})})
@@ -984,10 +1093,12 @@ async function refresh(){
  document.querySelector('#notice').textContent=data.nodes.length?'':'尚未添加 NaiveProxy 节点'
  for(const n of data.nodes){
  const tr=rows.insertRow()
- for(const v of [n.host+':'+n.port,n.user,n.running?'运行中':n.enabled?'异常':'停用',{local:'本地',mirror:'反向代理',frame:'嵌入',redirect:'跳转'}[n.mode]])tr.insertCell().textContent=v
+ for(const v of [n.host+':'+n.port,n.user,({h2:'H2',h3:'H3',dual:'H2 + H3'})[n.transport||'dual'],n.running?'运行中':n.enabled?'异常':'停用',socketLabel('TCP',n.listeners.tcp)+'\n'+socketLabel('UDP',n.listeners.udp),{local:'本地',mirror:'反向代理',frame:'嵌入',redirect:'跳转'}[n.mode]])tr.insertCell().textContent=v
  const actions=tr.insertCell()
- for(const [op,label] of Object.entries({edit:'编辑',toggle:n.enabled?'停用':'启用',restart:'重载',share:'分享',preview:'预览',delete:'删除'})){
+ for(const [op,label] of Object.entries({edit:'编辑',toggle:n.enabled?'停用':'启用',restart:'重载',share:'分享',probe:'检测 H3',preview:'预览',delete:'删除'})){
  const b=document.createElement('button');actions.append(b);b.textContent=label
+ if(op==='probe'&&(!n.running||n.transport==='h2'))b.disabled=true
+ if(op==='probe')b.title='只检测服务器本机的 HTTP/3 请求'
  if(op==='delete')b.className='danger'
  b.onclick=async()=>{
  try{
@@ -996,13 +1107,8 @@ async function refresh(){
  if(op==='delete'&&!confirm('删除 '+n.host+':'+n.port+'？'))return
  b.disabled=true
  const d=await api(op,{id:n.id})
- if(op==='share'){link.value=d.link;shareBox.showModal()
- const canvas=document.querySelector('#shareQr'),status=document.querySelector('#qrStatus')
- try{
- new QRious({element:canvas,value:d.link,size:300,padding:18,level:'M'})
- canvas.hidden=false;status.textContent=''
- }catch{canvas.hidden=true;status.textContent='二维码生成失败，请复制下方链接'}
- return}
+ if(op==='share'){showShares(d.links);return}
+ if(op==='probe'){tr.cells[4].textContent=tr.cells[4].textContent.split('\n').slice(0,2).join('\n')+'\n'+d.message;return}
  await refresh()
  }catch(e){alert(e.message)}finally{b.disabled=false}
  }
@@ -1010,7 +1116,7 @@ async function refresh(){
  }
  }catch(e){document.querySelector('#notice').textContent=e.message}
 }
-shareBox.onclose=()=>{const qr=document.querySelector('#shareQr');qr.hidden=true;qr.width=qr.width;link.value='';shareBox.querySelector('button').textContent='复制链接'}
+
 f.onsubmit=async e=>{
  e.preventDefault();const b=f.querySelector('.primary');b.disabled=true
  try{await api('save',{...Object.fromEntries(new FormData(f)),id:current,enabled:el.enabled.checked});modal.close();await refresh()}
@@ -1037,7 +1143,7 @@ for r in db.execute('select * from inbounds where enable=1'):
 src=Path('/var/lib/yg-naive/nodes.json')
 if src.exists():
     for i,n in json.loads(src.read_text()).items():
-        if n['enabled']:nodes[i]=dict(protocol='naiveproxy',stream={},settings={'user':n['user'],'pass':n['password']},remark=n['host'],host=n['host'],port=n['port'])
+        if n['enabled']:nodes[i]=dict(protocol='naiveproxy',transport=n.get('transport','dual'),stream={},settings={'user':n['user'],'pass':n['password']},remark=n['host'],host=n['host'],port=n['port'])
 def enc(s):return base64.b64encode(s.encode()).decode()
 def share(i,n):
     k=n['protocol'];s=n['settings'];st=n['stream'];h=n['host'];p=n['port'];name=n['remark'] or k+'-'+i[:6]
@@ -1083,6 +1189,11 @@ def subscription(fmt):
         try:url=share(i,n)
         except (KeyError,IndexError,TypeError):continue
         if not url:continue
+        if n['protocol']=='naiveproxy':
+            mode=n.get('transport','dual')
+            if mode!='h3':links.append(url+'-H2')
+            if mode!='h2':links.append(url.replace('naive+https://','naive+quic://',1)+'-H3')
+            continue
         links.append(url)
         k=n['protocol'];s=n['settings'];st=n['stream']
         if k not in ['vmess','vless','trojan','shadowsocks','http','socks']:continue
