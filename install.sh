@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# x-ui-yg + NaiveProxy | feifei200x | v1.2
+# x-ui-yg + NaiveProxy | feifei200x | v1.2.1
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -165,6 +165,29 @@ white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 white "x-ui-yg脚本快捷方式：x-ui"
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 
 }
+install_dependencies(){
+ local distro opts_dir
+ local -a opts=(-o Acquire::Retries=2)
+ distro=$( . /etc/os-release; printf '%s:%s' "$ID" "${VERSION_ID:-}" )
+ if [[ $distro == debian:11 ]];then
+  echo 'Debian 11 已结束 LTS。本次仅用 Debian 官方签名归档安装依赖，不修改系统源。'
+  opts_dir="$tmp/bullseye"
+  install -d -m755 "$opts_dir" "$opts_dir/lists"
+  chmod 711 "$tmp"
+  cat > "$opts_dir/archive.list" <<'SOURCES'
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://archive.debian.org/debian bullseye main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://archive.debian.org/debian-security bullseye-security main
+SOURCES
+  chmod 644 "$opts_dir/archive.list"
+  opts+=(-o "Dir::Etc::sourcelist=$opts_dir/archive.list" -o Dir::Etc::sourceparts=-
+         -o "Dir::State::lists=$opts_dir/lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+         -o Acquire::https::Timeout=45 -o Acquire::Languages=none -o APT::Update::Error-Mode=any)
+ fi
+ apt-get "${opts[@]}" update
+ apt-get "${opts[@]}" install -y --no-install-recommends curl ca-certificates python3 python3-aiohttp openssl certbot qrencode
+ chmod 700 "$tmp"
+ /usr/bin/python3 -I -c 'import aiohttp, yarl'
+}
 install_yg(){
  [[ -d /run/systemd/system ]] || { echo '需要 systemd';exit 1; }
  if [[ -e $db || -e $app || -e /usr/bin/x-ui || -e /etc/systemd/system/x-ui.service ]]; then echo '已存在安装，停止覆盖。已安装本版请用 x-ui 菜单 6';exit 1;fi
@@ -173,13 +196,13 @@ install_yg(){
  aarch64) arch=arm64;yh=a2272fc9a84a32f6e1442f3926e575df2f3588566b7cfa4b3b32c488ef037d2b;ch=e17517d2410e3667c16155f5e628b858d3e0ac49cc0abb8f234b65fd98387afd;;
  *) echo '仅支持 amd64 与 arm64';exit 1;;
  esac
+ if ! /usr/bin/python3 -I -c 'import aiohttp, yarl' 2>/dev/null || ! command -v openssl >/dev/null || ! command -v curl >/dev/null || ! command -v certbot >/dev/null || ! command -v qrencode >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]];then
+  install_dependencies
+ fi
  read -rp '面板域名（不含协议和端口） ' domain;checkdomain
  port=19885;path=$(openssl rand -hex 6);inner=17501
  askentry
  credentials
- if ! python3 -c 'import aiohttp' 2>/dev/null || ! command -v certbot >/dev/null || ! command -v qrencode >/dev/null;then
-  apt-get update; apt-get install -y --no-install-recommends curl ca-certificates python3-aiohttp openssl certbot qrencode
- fi
  python3 -I - "$port" "$inner" <<'PY'
 import socket,sys
 for p in sys.argv[1:]:
