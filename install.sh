@@ -1,0 +1,729 @@
+#!/usr/bin/env bash
+# x-ui-yg + NaiveProxy | feifei200x | v1.0
+# Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
+set -Eeuo pipefail
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+[[ $EUID == 0 ]] || { echo '请用 sudo x-ui 或 root 执行';exit 1; }
+home=/opt/yg-naive
+conf=/etc/xui-naive
+app=/usr/local/x-ui
+db=/etc/x-ui-yg/x-ui-yg.db
+cache=/var/cache/xui-yg-naive
+url=https://raw.githubusercontent.com/feifei200x/x-ui-yg-naive/main/install.sh
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+self=$(readlink -f "$0")
+cd /
+fetch(){
+ if ! echo "$2  $3"|sha256sum -c - >/dev/null 2>&1;then
+  curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$1" -o "$tmp/download"
+  echo "$2  $tmp/download"|sha256sum -c -
+  mv "$tmp/download" "$3"
+ fi
+}
+readconf(){
+ read -r domain port path inner < "$conf/settings"
+}
+checkdomain(){
+ [[ $domain =~ ^([a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}$ ]] || { echo '请填写小写域名';exit 1; }
+}
+certs(){
+ local live=/etc/letsencrypt/live/$domain
+ if [[ ! -s $live/fullchain.pem ]];then
+   echo '申请证书需要 TCP 80 可达。'
+   read -rp '接受 https://letsencrypt.org/repository/ 订户协议并用 Certbot 签发？[y/N] ' ans
+   [[ $ans == y ]] || exit 1
+   certbot certonly --standalone -n --agree-tos --register-unsafely-without-email --keep-until-expiring --cert-name "$domain" -d "$domain"
+ fi
+ openssl verify -purpose sslserver -verify_hostname "$domain" -untrusted "$live/fullchain.pem" "$live/fullchain.pem"
+ python3 -I -c 'import ssl,sys; ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(*sys.argv[1:])' "$live/fullchain.pem" "$live/privkey.pem"
+ if ! cmp -s "$live/fullchain.pem" "$conf/certs/$domain.crt" || ! cmp -s "$live/privkey.pem" "$conf/certs/$domain.key";then
+   install -m640 -g ygncert "$live/fullchain.pem" "$conf/certs/$domain.crt"
+   install -m640 -g ygncert "$live/privkey.pem" "$conf/certs/$domain.key"
+   if systemctl is-active --quiet yg-naive;then systemctl restart yg-naive;fi
+ fi
+ mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+ cat > /etc/letsencrypt/renewal-hooks/deploy/81-yg-naive <<'HOOK'
+#!/bin/bash
+set -eu
+read -r domain rest </etc/xui-naive/settings
+if [[ $RENEWED_LINEAGE == "/etc/letsencrypt/live/$domain" ]];then /usr/bin/x-ui cert;fi
+HOOK
+ chmod 700 /etc/letsencrypt/renewal-hooks/deploy/81-yg-naive
+ systemctl enable --now certbot.timer
+}
+askentry(){
+ read -rp "HTTPS 面板端口 [$port] " answer;port=${answer:-$port}
+ read -rp "登录路径 [$path] " answer;path=${answer:-$path};path=${path#/};path=${path%/}
+ [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -lt 65536 && $port != "$inner" && $path =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || { echo '端口或路径不正确';exit 1; }
+}
+credentials(){
+ read -rp '管理员用户名 ' user
+ read -rsp '管理员密码（不回显） ' pass;echo
+ [[ $user =~ ^[a-zA-Z0-9_.-]{1,48}$ && ${#pass} -ge 10 ]] || { echo '用户名无效或密码不足10位';exit 1; }
+}
+configure(){
+ printf '%s %s %s %s\n' "$domain" "$port" "$path" "$inner" > "$conf/settings"
+ python3 -I - "$db" "$inner" "$path" "${user:-}" "$home/template.json" 3<<<"${pass:-}" <<'PY'
+import os,sqlite3,sys,json
+db,port,path,user,tpl=sys.argv[1:]
+c=sqlite3.connect(db)
+with c:
+ if user:
+  password=os.fdopen(3).readline().rstrip('\n')
+  if c.execute('update users set username=?,password=? where id=1',(user,password)).rowcount!=1: raise SystemExit('管理员初始化失败')
+ for k,v in dict(webListen='127.0.0.1',webPort=port,webBasePath='/'+path+'/',webCertFile='',webKeyFile='').items():
+  c.execute('delete from settings where key=?',(k,))
+  c.execute('insert into settings(key,value) values (?,?)',(k,v))
+ if not c.execute("select 1 from settings where key='xrayTemplateConfig'").fetchone():
+  c.execute('insert into settings(key,value) values (?,?)',('xrayTemplateConfig',open(tpl).read()))
+PY
+ unset pass
+ chown ygcore:ygcore "$db"
+ chmod 600 "$db"
+ cat > /etc/systemd/system/yg-naive.service <<UNIT
+[Unit]
+Description=x-ui-yg HTTPS and NaiveProxy
+After=network-online.target x-ui.service
+Wants=x-ui.service
+[Service]
+User=ygnaive
+Group=ygnaive
+SupplementaryGroups=ygncert
+StateDirectory=yg-naive
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/yg-naive
+Environment=HOME=/var/lib/yg-naive
+ExecStart=/usr/bin/python3 -I $home/manager.py http://127.0.0.1:$inner /$path/ $port $domain
+Restart=on-failure
+RestartSec=4
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+UMask=0077
+KillMode=mixed
+[Install]
+WantedBy=multi-user.target
+UNIT
+ chmod 644 /etc/systemd/system/yg-naive.service
+ systemctl daemon-reload
+ systemctl enable x-ui yg-naive
+ systemctl restart x-ui
+ systemctl restart yg-naive
+ health
+}
+health(){
+ for n in {1..20};do
+  if curl -fsS --noproxy '*' --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/$path/" -o "$tmp/page" 2>/dev/null && grep -iq '<html' "$tmp/page";then
+   echo "面板地址 https://$domain:$port/$path/";return
+  fi
+  sleep 1
+ done
+ echo '面板检查失败，请查看 journalctl -u x-ui -u yg-naive';exit 1
+}
+sred='\033[5;31m'
+red='\033[0;31m'
+green='\033[0;32m'
+yellow='\033[0;33m'
+blue='\033[0;36m'
+bblue='\033[0;34m'
+plain='\033[0m'
+red(){ echo -e "\033[31m\033[01m$1\033[0m";}
+green(){ echo -e "\033[32m\033[01m$1\033[0m";}
+yellow(){ echo -e "\033[33m\033[01m$1\033[0m";}
+blue(){ echo -e "\033[36m\033[01m$1\033[0m";}
+white(){ echo -e "\033[37m\033[01m$1\033[0m";}
+banner(){
+white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"           
+echo -e "${bblue} ░██     ░██      ░██ ██ ██         ░█${plain}█   ░██     ░██   ░██     ░█${red}█   ░██${plain}  "
+echo -e "${bblue}  ░██   ░██      ░██    ░░██${plain}        ░██  ░██      ░██  ░██${red}      ░██  ░██${plain}   "
+echo -e "${bblue}   ░██ ░██      ░██ ${plain}                ░██ ██        ░██ █${red}█        ░██ ██  ${plain}   "
+echo -e "${bblue}     ░██        ░${plain}██    ░██ ██       ░██ ██        ░█${red}█ ██        ░██ ██  ${plain}  "
+echo -e "${bblue}     ░██ ${plain}        ░██    ░░██        ░██ ░██       ░${red}██ ░██       ░██ ░██ ${plain}  "
+echo -e "${bblue}     ░█${plain}█          ░██ ██ ██         ░██  ░░${red}██     ░██  ░░██     ░██  ░░██ ${plain}  "
+white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 
+white "甬哥Github项目  ：github.com/yonggekkk"
+white "甬哥Blogger博客 ：ygkkk.blogspot.com"
+white "甬哥YouTube频道 ：www.youtube.com/@ygkkk"
+white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 
+white "x-ui-yg脚本快捷方式：x-ui"
+red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 
+}
+install_yg(){
+ [[ -d /run/systemd/system ]] || { echo '需要 systemd';exit 1; }
+ if [[ -e $db || -e $app || -e /usr/bin/x-ui || -e /etc/systemd/system/x-ui.service ]]; then echo '已存在安装，停止覆盖。已安装本版请用 x-ui 菜单 6';exit 1;fi
+ case $(uname -m) in
+ x86_64) arch=amd64;yh=313680cfd17280334d654ad6d47b30a252f869aa572795ed257bc84e7f03f222;ch=9e4cfe86a7a12bd6cb4fb3641be850da2bcb4534a4797d307801bda530dd8974;;
+ aarch64) arch=arm64;yh=a2272fc9a84a32f6e1442f3926e575df2f3588566b7cfa4b3b32c488ef037d2b;ch=e17517d2410e3667c16155f5e628b858d3e0ac49cc0abb8f234b65fd98387afd;;
+ *) echo '仅支持 amd64 与 arm64';exit 1;;
+ esac
+ read -rp '面板域名（不含协议和端口） ' domain;checkdomain
+ port=19885;path=$(openssl rand -hex 6);inner=17501
+ askentry
+ credentials
+ if ! python3 -c 'import aiohttp' 2>/dev/null || ! command -v certbot >/dev/null || ! command -v qrencode >/dev/null;then
+  apt-get update; apt-get install -y --no-install-recommends curl ca-certificates python3-aiohttp openssl certbot qrencode
+ fi
+ python3 -I - "$port" "$inner" <<'PY'
+import socket,sys
+for p in sys.argv[1:]:
+ with socket.socket() as s:s.bind(('',int(p)))
+PY
+ install -d -m700 "$cache"
+ fetch "https://github.com/yonggekkk/x-ui-yg/releases/download/xui_yg/x-ui-linux-$arch.tar.gz" "$yh" "$cache/yg.tgz"
+ fetch "https://gitlab.com/rwkgyg/naiveproxy-yg/raw/main/caddy2-naive-linux-$arch.tar.gz" "$ch" "$cache/caddy.tgz"
+ tar -xzf "$cache/yg.tgz" --no-same-owner -C "$tmp"
+ tar -xzf "$cache/caddy.tgz" --no-same-owner -C "$tmp" caddy
+ getent group ygncert >/dev/null || groupadd --system ygncert
+ for u in ygcore ygnaive;do id "$u" >/dev/null 2>&1 || useradd -r -U -M -d /nonexistent -s /usr/sbin/nologin "$u";done
+ install -d -m755 "$home" "$conf"
+ install -d -m750 -g ygncert "$conf/certs"
+ certs
+ install -m755 "$tmp/caddy" "$home/caddy"
+ runuser -u ygnaive -- "$home/caddy" list-modules | grep -Fx http.handlers.forward_proxy
+ install -d -m700 -o ygcore -g ygcore /etc/x-ui-yg
+ install -d -m755 "$app"
+ install -m755 "$tmp/x-ui/x-ui" "$app/x-ui"
+ cp -a "$tmp/x-ui/bin" "$app/"
+ chmod 755 "$app/bin" "$app/bin/xray-linux-$arch"
+ chmod 644 "$app"/bin/*.dat
+ chown -R ygcore:ygcore "$app/bin"
+ (cd "$app"; runuser -u ygcore -- ./x-ui setting -port "$inner" -webBasePath "/$path/" >/dev/null)
+ cat > /etc/systemd/system/x-ui.service <<'UNIT'
+[Unit]
+Description=x-ui-yg
+After=network.target
+[Service]
+User=ygcore
+Group=ygcore
+SupplementaryGroups=ygncert
+WorkingDirectory=/usr/local/x-ui
+Environment=HOME=/etc/x-ui-yg
+ExecStart=/usr/local/x-ui/x-ui
+Restart=on-failure
+RestartSec=4
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/x-ui-yg /usr/local/x-ui/bin
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+UNIT
+ chmod 644 /etc/systemd/system/x-ui.service
+ resources
+ install -m755 "$self" /usr/bin/x-ui
+ configure
+ echo '安装完成，使用 sudo x-ui 管理'
+}
+resources(){
+ cat > "$tmp/manager.py" <<'MANAGER'
+import ssl
+import socket,ipaddress,asyncio, json, os, re, secrets, html, sys
+from pathlib import Path
+from aiohttp import web, ClientSession, DummyCookieJar
+from urllib.parse import urlsplit, quote
+from yarl import URL
+
+os.umask(0o077)
+ROOT=Path(__file__).resolve().parent
+DATA=Path.cwd()
+STATE=DATA/'nodes.json'
+CADDY=str(ROOT/'caddy')
+target,base,port=sys.argv[1:4]
+host=sys.argv[4]
+authority=host+(':'+port if port!='443' else '')
+origin='https://'+authority
+nodes=json.loads(STATE.read_text()) if STATE.exists() else {}
+processes={}
+lock=asyncio.Lock()
+domain=r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
+def check(ok,msg):
+    if not ok: raise ValueError(msg)
+
+def validate(d):
+    check(re.fullmatch(domain,d['host']),'请填写有效域名')
+    check(1<=d['port']<=65535 and d['port'] not in (80,int(port),urlsplit(target).port),'端口无效或已保留')
+    check(re.fullmatch(r'[A-Za-z0-9_.-]{1,48}',d['user']),'用户名限英文、数字、点、横线和下划线')
+    check(re.fullmatch(r'[A-Za-z0-9_@.+!-]{12,96}',d['password']),'密码需 12–96 位，可用英文数字和 _@.+!-')
+    check(d['mode'] in ['local','frame','redirect','mirror'],'展示类型错误')
+    check(0<len(d['title'])<=80 and len(d['body'])<=2000,'标题或正文长度不正确')
+    if d['mode']!='local':
+        u=urlsplit(d['url'])
+        check(re.fullmatch(r"https://[A-Za-z0-9./_?&=%~:+-]{1,500}",d['url']) and
+              re.fullmatch(domain,u.hostname or '') and u.hostname!=d['host'] and u.port in (None,443),'请填写其他网站的 HTTPS 地址')
+    check(d['tls'] in ('auto','files'),'证书类型错误')
+
+def render(i,d):
+    validate(d)
+    folder=DATA/i
+    folder.mkdir(exist_ok=True)
+    name=html.escape(d['title'])
+    page=f"""<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{name}</title>
+<style>body{{margin:0;background:#f3f6fa;color:#163448;font:18px/1.8 system-ui}}main{{max-width:680px;margin:14vh auto;padding:36px}}h1{{line-height:1.2;font-size:clamp(32px,6vw,64px)}}p{{white-space:pre-wrap}}iframe{{position:fixed;inset:0;width:100%;height:100%;border:0}}</style>"""
+    url=d['url']
+    if d['mode']=='frame':
+        page+=f'<iframe referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin" src="{html.escape(url)}"></iframe>'
+    else:
+        page+=f'<main><h1>{name}</h1><p>{html.escape(d["body"])}</p></main>'
+    (folder/'index.html').write_text(page+'</html>')
+    h,p=d['host'],d['port']
+    tls=f'tls /etc/xui-naive/certs/{h}.crt /etc/xui-naive/certs/{h}.key' if d['tls']=='files' else ''
+    display=f'redir "{url}" 302' if d['mode']=='redirect' else f'''root * "{folder}"
+        rewrite * /index.html
+        file_server'''
+    if d['mode']=='mirror':
+        u=urlsplit(url)
+        check(u.path in ('','/') and not u.query and u.hostname!=host,'反向代理仅支持其他站点的 HTTPS 根地址')
+        addresses=[r[4][0] for r in socket.getaddrinfo(u.hostname,443,type=socket.SOCK_STREAM)]
+        check(addresses and all(ipaddress.ip_address(a).is_global and not ipaddress.ip_address(a).is_multicast for a in addresses),'只允许公网网站')
+        ip=next((x for x in addresses if ':' not in x),None)
+        check(ip,'反代站点需要 IPv4')
+        display=f"""reverse_proxy https://{ip} {{
+            header_up Host {u.hostname}
+            header_up -Authorization
+            header_up -Proxy-Authorization
+            header_up -Cookie
+            header_down -Set-Cookie
+            transport http {{
+                tls_server_name {u.hostname}
+            }}
+        }}"""
+    config=DATA/(i+'.Caddyfile')
+    config.write_text(f'''{{
+    admin off
+    auto_https {'off' if tls else 'disable_redirects'}
+}}
+https://:{p}, https://{h}:{p} {{
+    {tls}
+    route {{
+        forward_proxy {{
+            basic_auth {d['user']} {d['password']}
+            hide_ip
+            hide_via
+            probe_resistance
+        }}
+        {display}
+    }}
+}}
+''')
+    return config
+
+async def stop(i):
+    proc=processes.pop(i,None)
+    if proc and proc.returncode is None:
+        proc.terminate()
+        try: await asyncio.wait_for(proc.wait(),6)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+
+async def apply(i,d):
+    cfg=render(i,d) if d else None
+    if d and d['enabled']:
+        opts=['--adapter','caddyfile','--config',str(cfg)]
+        test=await asyncio.create_subprocess_exec(CADDY,'validate',*opts,stdout=-3,stderr=-3)
+        check(await test.wait()==0,'Caddy 校验失败，请检查证书和模块')
+    await stop(i)
+    if d and d['enabled']:
+        proc=processes[i]=await asyncio.create_subprocess_exec(CADDY,'run',*opts)
+        await asyncio.sleep(1)
+        check(proc.returncode is None,'启动失败，请检查端口或证书')
+    elif cfg:
+        cfg.unlink(missing_ok=True)
+    if not d:
+        (DATA/(i+'.Caddyfile')).unlink(missing_ok=True)
+        (DATA/i/'index.html').unlink(missing_ok=True)
+        if (DATA/i).is_dir(): (DATA/i).rmdir()
+
+def running(i):
+    return i in processes and processes[i].returncode is None
+
+async def change(req):
+    async with lock:
+        a=await req.json()
+        op=a['op']
+        i=a.get('id','')
+        old=nodes.get(i)
+        if op!='list':
+            check(op in ('save','toggle','delete','share','restart') and (old or (not i and op=='save')),'操作无效')
+            if op=='share':
+                link='naive+https://{}:{}@{}:{}'.format(quote(old['user'],safe=''),quote(old['password'],safe=''),old['host'],old['port'])
+                return {'link':link}
+            i=i or secrets.token_hex(10)
+            d=dict(old or {})
+            if op=='save':
+                d.update({k:str(a[k]).strip() for k in ('host','user','title','body','mode','url','tls')})
+                d.update(port=int(a['port']),password=a.get('password') or d.get('password') or secrets.token_urlsafe(21),enabled=bool(a['enabled']))
+                validate(d)
+                check(all(k==i or x['port']!=d['port'] for k,x in nodes.items()),'节点端口重复')
+            if op=='toggle': d['enabled']=not d['enabled']
+            new=dict(nodes)
+            if op=='delete': del new[i]
+            else: new[i]=d
+            tmp=STATE.with_suffix('.tmp')
+            tmp.write_text(json.dumps(new,ensure_ascii=False))
+            try:
+                await apply(i,new.get(i))
+                tmp.replace(STATE)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                await apply(i,old)
+                raise
+            nodes.clear()
+            nodes.update(new)
+        return {'nodes':[dict({k:v for k,v in x.items() if k!='password'},id=i,running=running(i)) for i,x in nodes.items()]}
+
+async def route(r):
+    if r.headers.get("Host")!=authority: raise web.HTTPForbidden()
+    path=r.path
+    if r.method not in ('HEAD','GET') and r.headers.get('Origin',origin)!=origin: raise web.HTTPForbidden()
+    if path==base.rstrip('/'):raise web.HTTPFound(base)
+    if path==base+'xui/setting/update':
+        fields=await r.post()
+        if not fields or any(str(fields.get(k,''))!=v for k,v in dict(webListen='127.0.0.1',webPort=str(urlsplit(target).port),webBasePath=base,webCertFile='',webKeyFile='').items()):
+            return web.json_response(dict(success=False,msg='请使用服务器 x-ui 菜单 4 更改面板入口'))
+    if path.startswith(base+'sub/'):
+        root=Path('/etc/xui-naive/sub')
+        fmt=path.split('/')[-1]
+        if fmt not in ['base64','sing','clash'] or not (root/'token').exists() or not secrets.compare_digest(path.encode(),(base+'sub/'+(root/'token').read_text().strip()+'/'+fmt).encode()):
+            raise web.HTTPNotFound()
+        return web.Response(body=(root/fmt).read_bytes(),content_type='text/plain',headers={'Cache-Control':'no-store'})
+    api=base+'xui/naive' 
+    session=r.app['http']
+    if path in (api,api+'/api'):
+        async with session.post(target+base+'xui/inbound/list',headers={'Cookie':r.headers.get('Cookie','')},allow_redirects=False) as res:
+            if res.status!=200 or res.content_type!='application/json' or (await res.json()).get('success') is not True:
+                raise web.HTTPForbidden(text='请先登录原面板')
+        headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'}
+        if path==api: return web.Response(text=(ROOT/'ui.html').read_text(),content_type='text/html',headers=headers)
+        if r.method!='POST' or r.headers.get('Origin')!=origin or r.content_type!='application/json' or r.headers.get('X-Naive')!='1':
+            raise web.HTTPForbidden()
+        try: return web.json_response(await change(r),headers=headers)
+        except ValueError as e: return web.json_response({'error':str(e)},status=400,headers=headers)
+        except Exception: return web.json_response({'error':'操作失败，请检查服务日志及磁盘权限'},status=500,headers=headers)
+    if not path.startswith(base): raise web.HTTPNotFound()
+    skip={'host','connection','content-length','transfer-encoding','accept-encoding','upgrade','proxy-authorization'}
+    h={k:v for k,v in r.headers.items() if k.lower() not in skip}
+    h['Accept-Encoding']='identity'
+    async with session.request(r.method,URL(target+r.raw_path,encoded=True),headers=h,data=await r.read(),allow_redirects=False) as res:
+        data=await res.read()
+        if res.content_type=='text/html' and path.startswith(base+'xui/'):
+            marker=f'<a-menu-item key="{base}xui/inbounds">'.encode()
+            item=f'<a-menu-item key="{api}"><a-icon type="global"></a-icon><span>NaiveProxy</span></a-menu-item>'.encode()
+            data=data.replace(marker,item+marker)
+            if path==base+'xui/inbounds':
+                data=data.replace(b'<a-select v-model="inbound.protocol"',b'<a-select :value="inbound.protocol" @change="pickProtocol"')
+                data=data.replace(b'[[ p ]]</a-select-option>',b'[[ p ]]</a-select-option><a-select-option value="naiveproxy">NaiveProxy</a-select-option>',1)
+                data=data.replace(b'streamNetworkChange(oldValue) {',b"pickProtocol(v){if(v==='naiveproxy'){location.href='naive?add=1';return}this.inbound.protocol=v},streamNetworkChange(oldValue) {",1)
+                data=data.replace('添加节点</a-button>'.encode(),('添加节点</a-button><a-button href="'+api+'">NaiveProxy</a-button>').encode(),1)
+            if path==base+'xui/setting':
+                text=data.decode()
+                text=re.sub(r'<setting-list-item [^>]+?v-model(?:\.number)?="allSetting\.web(?:Listen|Port|BasePath|CertFile|KeyFile)"></setting-list-item>','',text)
+                text=re.sub(r'(<setting-list-item type="textarea" title="自定义配置模版" desc=").*?("(\s+)v-model="allSetting.xrayTemplateConfig")',r'\1配置 Xray 路由与出站，入口设置请用服务器菜单 4。\2',text,flags=re.S)
+                data=text.encode()
+        out=web.Response(body=data,status=res.status)
+        for k,v in res.headers.items():
+            if k.lower() not in skip|{'content-encoding','etag'}:
+                if k.lower()=='set-cookie':
+                    v+='; Secure; HttpOnly; SameSite=Lax'
+                out.headers.add(k,v.replace(target,origin) if k.lower()=='location' else v)
+        out.headers['X-Frame-Options']='DENY'
+        out.headers['Referrer-Policy']='no-referrer'
+        return out
+
+async def start(app):
+    app['http']=ClientSession(cookie_jar=DummyCookieJar(),trust_env=False)
+    for i,d in nodes.items():
+        try: await apply(i,d)
+        except Exception: print('节点启动失败',i,flush=True)
+
+async def close(app):
+    await app['http'].close()
+    for i in list(processes): await stop(i)
+
+if __name__=='__main__':
+    app=web.Application(client_max_size=64*1024**2)
+    app.router.add_route('*','/{tail:.*}',route)
+    app.on_startup.append(start)
+    app.on_cleanup.append(close)
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain('/etc/xui-naive/certs/'+host+'.crt','/etc/xui-naive/certs/'+host+'.key')
+    web.run_app(app,host='0.0.0.0',port=int(port),ssl_context=ctx,access_log=None)
+
+MANAGER
+ cat > "$tmp/ui.html" <<'UIHTML'
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NaiveProxy · x-ui-yg</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#142942;background:#f2f5f9;font:15px/1.6 system-ui}header{background:#001529;padding:18px 5%;color:white}a{color:inherit;text-decoration:none}main{max-width:1180px;margin:40px auto;padding:0 4%}section,dialog{border:none;background:white;border-radius:12px;padding:20px;box-shadow:0 4px 18px #1429420b}section{overflow:auto}dialog{width:min(94%,600px);max-height:92vh;color:inherit}dialog::backdrop{background:#00152980}h1,h2{margin:8px 0}small,p{color:#60748b}button,input,textarea,select{font:inherit;padding:7px 12px;border:1px solid #d6e0ea;border-radius:6px;background:white;color:inherit}button{cursor:pointer;color:#1668bb;margin:3px}button:hover{background:#e5f3ff}.primary,.primary:hover{color:white;background:#1677ff}input,select,textarea{width:100%;margin:4px 0 10px}input[type=checkbox]{width:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}td,th{text-align:left;padding:14px 8px;border-bottom:1px solid #ecf0f3}th{color:#60748b}.bar{display:flex;align-items:center;justify-content:space-between;gap:14px}.bar>*{flex:1}.bar button{flex:none}.danger{color:#c53434}#notice{color:#9e4c04}
+</style>
+<header><a href="inbounds">← x-ui-yg　/　节点列表</a>　　NaiveProxy</header>
+<main><div class="bar"><h1>NaiveProxy</h1><button onclick="refresh()">刷新</button><button class="primary" onclick="edit()">＋ 添加节点</button></div>
+<p>使用独立 Caddy 服务。每个节点独占一个端口，启用后请确认域名解析、证书与防火墙。</p>
+<section><table><thead><tr><th>节点地址</th><th>用户</th><th>运行状态</th><th>展示网页</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table><p id="notice"></p></section>
+<dialog id="modal"><form id="form"><h2 id="heading"></h2>
+<div class="bar"><label>域名<input name="host" required placeholder="node.example.org"></label><label>端口<input name="port" type="number" min="1" max="65535" required value="443"></label></div>
+<div class="bar"><label>用户名<input name="user" required autocomplete="off"></label><label>密码<input name="password" type="password" autocomplete="new-password" placeholder="新增留空自动生成，编辑留空保留"></label></div>
+<label>证书<select name="tls"><option value="auto">自动申请（建议使用 443）</option><option value="files">已有证书 /etc/xui-naive/certs/域名.crt 和 .key</option></select></label>
+<label>伪装展示网页<select name="mode" onchange="fields()"><option value="local">本地自定义页面</option><option value="mirror">HTTPS 反向代理（仅根地址）</option><option value="frame">嵌入外站，保留当前网址</option><option value="redirect">302 跳转到外站</option></select></label>
+<label>页面标题<input name="title" value="Welcome" maxlength="80" required></label>
+<label id="copytext">正文<textarea name="body" maxlength="2000" rows="3">欢迎访问本站。</textarea></label>
+<label id="external">HTTPS 展示网址<input name="url" placeholder="https://example.org/"><small>反代仅适用于公开静态站点，不转发 Cookie。仅使用获得授权的站点。外站禁止嵌入时请选择跳转。</small></label>
+<div class="bar"><label><input type="checkbox" name="enabled" checked> 启用节点</label><button type="button" onclick="modal.close()">取消</button><button class="primary">保存并应用</button></div></form></dialog>
+<dialog id="shareBox"><h2>客户端链接</h2><p>包含密码，请妥善保管。</p><textarea id="link" readonly rows="4"></textarea><button onclick="navigator.clipboard.writeText(link.value).then(()=>this.textContent='已复制').catch(()=>link.select())">复制链接</button><button onclick="shareBox.close()">关闭</button></dialog></main>
+<script>
+const f=document.querySelector('#form'),el=f.elements,modal=document.querySelector('#modal'),rows=document.querySelector('#rows'),link=document.querySelector('#link'),shareBox=document.querySelector('#shareBox')
+let current=''
+async function api(op,args={}){
+ const res=await fetch(location.pathname+'/api',{method:'POST',headers:{'Content-Type':'application/json','X-Naive':'1'},body:JSON.stringify({...args,op})})
+ if(res.status===403)throw Error('登录已过期，请返回面板登录')
+ const data=await res.json()
+ if(!res.ok)throw Error(data.error||'请求失败')
+ return data
+}
+function fields(){
+ document.querySelector('#copytext').hidden=el.mode.value!=='local'
+ document.querySelector('#external').hidden=el.mode.value==='local'
+}
+function edit(n={}){
+ current=n.id||'';f.reset();el.host.value=location.hostname;el.tls.value='files'
+ for(const k of Object.keys(n))if(el.namedItem(k))el.namedItem(k).value=n[k]
+ el.enabled.checked=n.enabled!==false
+ document.querySelector('#heading').textContent=current?'编辑节点':'添加节点'
+ fields();modal.showModal()
+}
+async function refresh(){
+ try{
+ const data=await api('list');rows.replaceChildren()
+ document.querySelector('#notice').textContent=data.nodes.length?'':'尚未添加 NaiveProxy 节点'
+ for(const n of data.nodes){
+ const tr=rows.insertRow()
+ for(const v of [n.host+':'+n.port,n.user,n.running?'运行中':n.enabled?'异常':'停用',{local:'本地',mirror:'反向代理',frame:'嵌入',redirect:'跳转'}[n.mode]])tr.insertCell().textContent=v
+ const actions=tr.insertCell()
+ for(const [op,label] of Object.entries({edit:'编辑',toggle:n.enabled?'停用':'启用',restart:'重载',share:'分享',preview:'预览',delete:'删除'})){
+ const b=document.createElement('button');actions.append(b);b.textContent=label
+ if(op==='delete')b.className='danger'
+ b.onclick=async()=>{
+ try{
+ if(op==='edit')return edit(n)
+ if(op==='preview')return window.open('https://'+n.host+':'+n.port+'/','_blank','noopener,noreferrer')
+ if(op==='delete'&&!confirm('删除 '+n.host+':'+n.port+'？'))return
+ b.disabled=true
+ const d=await api(op,{id:n.id})
+ if(op==='share'){link.value=d.link;shareBox.showModal();return}
+ await refresh()
+ }catch(e){alert(e.message)}finally{b.disabled=false}
+ }
+ }
+ }
+ }catch(e){document.querySelector('#notice').textContent=e.message}
+}
+shareBox.onclose=()=>{link.value='';shareBox.querySelector('button').textContent='复制链接'}
+f.onsubmit=async e=>{
+ e.preventDefault();const b=f.querySelector('.primary');b.disabled=true
+ try{await api('save',{...Object.fromEntries(new FormData(f)),id:current,enabled:el.enabled.checked});modal.close();await refresh()}
+ catch(err){alert(err.message)}finally{b.disabled=false}
+}
+refresh()
+if(location.search==='?add=1'){edit();el.host.value=location.hostname;el.tls.value='files';history.replaceState(null,'',location.pathname)}
+</script></html>
+UIHTML
+ cat > "$tmp/template.json" <<'CONFIG'
+{"api": {"services": ["HandlerService", "LoggerService", "StatsService"], "tag": "api"}, "inbounds": [{"listen": "127.0.0.1", "port": 62789, "protocol": "dokodemo-door", "settings": {"address": "127.0.0.1"}, "tag": "api"}], "policy": {"system": {"statsInboundDownlink": true, "statsInboundUplink": true}, "levels": {"0": {"statsUserDownlink": true, "statsUserUplink": true}}}, "outbounds": [{"protocol": "freedom", "tag": "blocked", "settings": {"firewall": [{"action": "block"}]}}, {"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}}}, {"tag": "vps-outbound-v4", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4v6"}}}, {"tag": "vps-outbound-v6", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "UseIPv6v4"}}}], "routing": {"domainStrategy": "AsIs", "rules": [{"inboundTag": ["api"], "outboundTag": "api", "type": "field"}, {"type": "field", "port": "443", "network": "udp", "outboundTag": "blocked"}, {"type": "field", "domain": ["www.gstatic.com"], "outboundTag": "direct"}, {"ip": ["geoip:cn"], "outboundTag": "blocked", "type": "field"}, {"outboundTag": "blocked", "protocol": ["bittorrent"], "type": "field"}, {"type": "field", "outboundTag": "vps-outbound-v4", "domain": ["ip.gs", "yg-kkk.com"]}, {"type": "field", "outboundTag": "vps-outbound-v6", "domain": ["api64.ipify.org", "yg-kkk.com"]}, {"type": "field", "outboundTag": "direct", "network": "udp,tcp"}]}, "stats": {}}
+CONFIG
+ cat > "$tmp/export.py" <<'SUBPY'
+import json,sys,sqlite3,base64,time
+from pathlib import Path
+from urllib.parse import quote,urlencode
+host,out=sys.argv[1:]
+db=sqlite3.connect('file:/etc/x-ui-yg/x-ui-yg.db?mode=ro',uri=True)
+db.row_factory=sqlite3.Row
+nodes={}
+for r in db.execute('select * from inbounds where enable=1'):
+    if r['expiry_time'] and 0<r['expiry_time']<time.time()*1000:continue
+    nodes[str(r['id'])]=dict(host=host,port=r['port'],protocol=r['protocol'],remark=r['remark'],settings=json.loads(r['settings']),stream=json.loads(r['stream_settings'] or '{}') or {})
+src=Path('/var/lib/yg-naive/nodes.json')
+if src.exists():
+    for i,n in json.loads(src.read_text()).items():
+        if n['enabled']:nodes[i]=dict(protocol='naiveproxy',stream={},settings={'user':n['user'],'pass':n['password']},remark=n['host'],host=n['host'],port=n['port'])
+def enc(s):return base64.b64encode(s.encode()).decode()
+def share(i,n):
+    k=n['protocol'];s=n['settings'];st=n['stream'];h=n['host'];p=n['port'];name=n['remark'] or k+'-'+i[:6]
+    net=st.get('network','tcp')
+    tls=st.get('security','none')
+    if k=='hysteria' and net=='hysteria' and tls=='tls':
+        users=s.get('clients') or s.get('users') or []
+        if len(users)!=1 or not users[0].get('auth'):return None
+        return 'hysteria2://'+quote(users[0]['auth'],safe='')+'@'+h+':'+str(p)+'/?sni='+h+'#'+quote(name,safe='')
+    if net not in ['tcp','raw','ws'] or tls not in ['tls','none','']:return None
+    if net=='raw':net='tcp'
+    path=st.get('wsSettings',{}).get('path','/')
+    if k=='dokodemo-door':return None
+    if k in ['vmess','vless','trojan']:
+        if len(s.get('clients',[]))!=1:return None
+        a=s['clients'][0];cred=a.get('id') or a.get('password')
+        if a.get('flow') or not cred:return None
+    elif k=='hysteria':return None
+    elif k=='shadowsocks':
+        if not s.get('password') or net!='tcp' or tls=='tls':return None
+        cred=enc(s['method']+':'+s['password']).rstrip('=')
+    elif k=='naiveproxy':cred=s['user']+':'+quote(s['pass'],safe='')
+    else:
+        if len(s.get('accounts',[]))!=1 or net!='tcp' or tls=='tls':return None
+        u=s['accounts'][0];cred=quote(u['user'],safe='')+':'+quote(u['pass'],safe='')
+    q=''
+    if k=='vmess':
+        url='vmess://'+enc(json.dumps(dict(v='2',ps=name,add=h,port=str(p),id=cred,aid='0',scy='auto',net=net,type='none',host=h,path=path,tls='tls' if tls=='tls' else '',sni=h)))
+    else:
+        if k in ('vless','trojan'):
+            params=dict(type=net,security=tls or 'none')
+            if k=='vless':params['encryption']='none'
+            if tls=='tls':params['sni']=h
+            if net=='ws':params['path']=path
+            q='?'+urlencode(params)
+        scheme={'naiveproxy':'naive+https','socks':'socks5','shadowsocks':'ss'}.get(k,k)
+        url=f'{scheme}://{cred}@{h}:{p}{q}#'+quote(name,safe='')
+    return url
+
+def subscription(fmt):
+    links=[];clash=[];sing=[]
+    for i,n in nodes.items():
+        try:url=share(i,n)
+        except (KeyError,IndexError,TypeError):continue
+        if not url:continue
+        links.append(url)
+        k=n['protocol'];s=n['settings'];st=n['stream']
+        if k not in ['vmess','vless','trojan','shadowsocks','http','socks']:continue
+        name=(n['remark'] or k)+'-'+i[:6]
+        a=dict(name=name,type={'shadowsocks':'ss','socks':'socks5'}.get(k,k),server=n['host'],port=n['port'])
+        b=dict(tag=name,type=k,server=n['host'],server_port=n['port'])
+        if k in ['vmess','vless']:
+            a['uuid']=b['uuid']=s['clients'][0]['id']
+            if k=='vmess':a.update(alterId=0,cipher='auto');b.update(security='auto')
+        elif k=='trojan':a['password']=b['password']=s['clients'][0]['password']
+        elif k=='shadowsocks':
+            a['cipher']=b['method']=s['method'];a['password']=b['password']=s['password']
+        else:
+            acc=s['accounts'][0]
+            a['username']=b['username']=acc['user'];a['password']=b['password']=acc['pass']
+            if k=='socks':b['version']='5'
+        if k=='trojan' and st.get('security')!='tls':continue
+        if st.get('security')=='tls':
+            if k!='trojan':a.update(tls=True,servername=n['host'])
+            b['tls']=dict(enabled=True,server_name=n['host'])
+        if st.get('network')=='ws':
+            a['network']='ws';a['ws-opts']={'path':st['wsSettings']['path']}
+            b['transport']=dict(type='ws',path=a['ws-opts']['path'])
+        clash.append(a);sing.append(b)
+    if fmt=='clash':return json.dumps(dict(proxies=clash),ensure_ascii=False)
+    if fmt=='sing':return json.dumps(dict(outbounds=sing),ensure_ascii=False)
+    return enc('\n'.join(links))
+
+for fmt in ('base64','sing','clash'):Path(out,fmt).write_text(subscription(fmt))
+SUBPY
+ python3 -m py_compile "$tmp/manager.py" "$tmp/export.py"
+ install -m644 "$tmp/manager.py" "$tmp/ui.html" "$tmp/template.json" "$tmp/export.py" "$home/"
+}
+subscriptions(){
+ readconf
+ python3 -I "$home/export.py" "$domain" "$tmp"
+ install -d -m750 -g ygnaive "$conf/sub"
+ if [[ ! -s $conf/sub/token ]];then openssl rand -hex 24 > "$tmp/token"; install -m640 -g ygnaive "$tmp/token" "$conf/sub/token";fi
+ for fmt in base64 clash sing;do
+   install -m640 -g ygnaive "$tmp/$fmt" "$conf/sub/$fmt"
+   link="https://$domain:$port/$path/sub/$(cat "$conf/sub/token")/$fmt"
+   echo "$fmt $link"
+   qrencode -t ANSIUTF8 "$link"
+ done
+}
+manage(){
+ readconf
+ echo '1. 修改用户名密码   2. 修改面板端口与登录路径   3. 重置入口为随机路径'
+ read -rp '选择 ' option
+ case $option in
+  1) credentials;;
+  2) askentry;;
+  3) path=$(openssl rand -hex 8);;
+  *) return;;
+ esac
+ b=$(mktemp -d /root/xui-settings-XXXXXXXX)
+ echo "备份 $b"
+ systemctl stop yg-naive x-ui
+ cp -a "$db" "$conf/settings" /etc/systemd/system/yg-naive.service "$b/"
+ if ! (set -e; configure);then
+   systemctl stop yg-naive x-ui
+   cp -a "$b/x-ui-yg.db" "$db"
+   cp -a "$b/settings" "$conf/"
+   cp -a "$b/yg-naive.service" /etc/systemd/system/
+   systemctl daemon-reload; systemctl start x-ui yg-naive;return 1
+ fi
+}
+case ${1:-menu} in
+ install) install_yg;exit;;
+ cert) readconf;certs;exit;;
+ check) readconf;health;exit;;
+ upgrade)
+   readconf; resources; install -m755 "$self" /usr/bin/x-ui.new; mv -f /usr/bin/x-ui.new /usr/bin/x-ui
+   systemctl restart yg-naive;health;exit;;
+ menu) ;;
+ *) exit 2;;
+esac
+banner
+green ' 1. 一键安装 x-ui'
+green ' 2. 卸载 x-ui（备份后移除）'
+white '----------------------------------------------------------------------------------'
+green ' 4. 变更 x-ui 面板设置【用户名密码、登录端口、根路径、还原入口】'
+green ' 5. 关闭、启动、重启 x-ui'
+green ' 6. 更新 x-ui 管理脚本和网页扩展'
+white '----------------------------------------------------------------------------------'
+green ' 7. 更新并查看聚合通用节点、clash-meta 与 sing-box 订阅链接'
+green ' 8. 查看 x-ui 运行日志'
+green ' 9. 一键原版 BBR+FQ 加速'
+green '10. 管理 ACME 域名证书'
+green '13. 刷新 IP 配置及参数显示'
+green '14. 脚本说明'
+green ' 0. 退出脚本'
+white '~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~'
+echo "系统 $(. /etc/os-release; echo "$PRETTY_NAME")  架构 $(uname -m)  TCP $(sysctl -n net.ipv4.tcp_congestion_control)"
+echo "本机地址 $(hostname -I)"
+if [[ -s $conf/settings ]];then
+ readconf
+ echo "x-ui 状态 $(systemctl is-active x-ui)   自启 $(systemctl is-enabled x-ui)  NaiveProxy 管理 $(systemctl is-active yg-naive)"
+ echo "Xray $(pgrep -u ygcore -f 'bin/xray-linux-' >/dev/null && echo 运行中 || echo 未运行)"
+ echo "登录地址 https://$domain:$port/$path/"
+ echo "NaiveProxy https://$domain:$port/$path/xui/naive"
+else echo 'x-ui 未安装';fi
+read -rp '请输入菜单编号 ' answer
+case "$answer" in
+ 1) install_yg;;
+ 2)
+  readconf
+  read -rp '将停止面板和全部节点，输入 YES 备份并卸载 ' ok
+  [[ $ok == YES ]] || exit 0
+  b=$(mktemp -d /root/xui-yg-backup-XXXXXXXX)
+  systemctl disable --now yg-naive x-ui
+  for f in /etc/letsencrypt/renewal-hooks/deploy/81-yg-naive /etc/systemd/system/{yg-naive,x-ui}.service /usr/bin/x-ui "$home" "$app" "$conf" /etc/x-ui-yg /var/lib/yg-naive;do
+   if [[ -e $f ]];then mkdir -p "$b$(dirname "$f")";mv -T "$f" "$b$f";fi
+  done
+  systemctl daemon-reload; echo "保留 Certbot 和备份 $b";;
+ 4) manage;;
+ 5) read -rp '1 启动  2 停止  3 重启 ' a;case "$a" in 1) systemctl start x-ui yg-naive;;2) systemctl stop yg-naive x-ui;;3) systemctl restart x-ui yg-naive;;esac;;
+ 6) curl -fsSL "$url" -o "$tmp/latest";bash -n "$tmp/latest";bash "$tmp/latest" upgrade;;
+ 7) subscriptions;;
+ 8) journalctl -u x-ui -u yg-naive -n 60 --no-pager;;
+ 9) read -rp '将修改系统 TCP 拥塞控制和默认队列，继续？[y/N] ' a
+   if [[ $a == y ]];then modprobe tcp_bbr; printf '%s\n' net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr > /etc/sysctl.d/91-xui-yg-bbr.conf;sysctl -p /etc/sysctl.d/91-xui-yg-bbr.conf;fi;;
+ 10) readconf;certs;certbot certificates --cert-name "$domain";;
+ 13) exec bash "$self";;
+ 14) echo 'https://github.com/feifei200x/x-ui-yg-naive  |  上游 https://github.com/yonggekkk/x-ui-yg';;
+ 0) exit;;
+ *) echo '无效编号';exit 2;;
+esac
