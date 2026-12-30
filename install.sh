@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # x-ui-yg + NaiveProxy | feifei200x
-readonly SCRIPT_VERSION=1.3.2
+readonly SCRIPT_VERSION=1.3.3
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -1419,8 +1419,12 @@ update_panel(){
  [[ -s $conf/settings ]] || { echo '尚未安装，请先选择菜单 1';return 1; }
  if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]];then ensure_dependencies;fi
  echo "当前脚本 V$SCRIPT_VERSION，正在检查 GitHub 主分支"
- curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 --proto '=https' --proto-redir '=https' \
-   -H 'Cache-Control: no-cache' "$url?update=$(date +%s)" -o "$latest"
+ local api=https://api.github.com/repos/feifei200x/x-ui-yg-naive/contents/install.sh
+ local -a flags=(-fsSL --connect-timeout 12 --max-time 60 --proto '=https' --proto-redir '=https' -H 'Cache-Control: no-cache')
+ if ! curl "${flags[@]}" -H 'Accept: application/vnd.github.raw+json' "$api?ref=main&ts=$(date +%s)" -o "$latest";then
+   echo 'GitHub API 暂不可用，改用备用下载地址，结果可能受缓存影响'
+   curl "${flags[@]}" --retry 2 "$url?update=$(date +%s)" -o "$latest"
+ fi
  bash -n "$latest"
  line=$(grep -E '^readonly SCRIPT_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "$latest") || {
    echo '下载内容缺少有效脚本版本，停止更新';return 1
