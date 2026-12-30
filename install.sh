@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# x-ui-yg + NaiveProxy | feifei200x | v1.3.0
+# x-ui-yg + NaiveProxy | feifei200x
+readonly SCRIPT_VERSION=1.3.1
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -162,7 +163,7 @@ white "甬哥Github项目  ：github.com/yonggekkk"
 white "甬哥Blogger博客 ：ygkkk.blogspot.com"
 white "甬哥YouTube频道 ：www.youtube.com/@ygkkk"
 white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 
-white "x-ui-yg脚本快捷方式：x-ui"
+white "X-ui-yg: V$SCRIPT_VERSION    脚本快捷方式：x-ui"
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 
 }
 # Check the same Python interpreter and isolated imports used by the services.
@@ -634,7 +635,8 @@ for(const b of buttons)b.onclick=()=>{
 request()
 </script></html>
 MAINTEND
- cat > "$tmp/manager.py" <<'MANAGER'
+ printf 'SCRIPT_VERSION = b"V%s"\n' "$SCRIPT_VERSION" > "$tmp/manager.py"
+ cat >> "$tmp/manager.py" <<'MANAGER'
 import ssl
 import socket,ipaddress,asyncio, json, os, re, secrets, html, sys
 from pathlib import Path
@@ -1083,6 +1085,9 @@ function ygShareHost(value) {
                 data=data.replace(prefix+internal.encode(),prefix+base.encode())
                 data=data.replace(prefix+internal.replace('/',r'\/').encode(),prefix+base.replace('/',r'\/').encode())
         if res.content_type=='text/html' and path.startswith(base+'xui/'):
+            # Only replace the upstream dashboard badge, never core versions.
+            data=re.sub(rb'(X-ui-yg:\s*<a-tag\b[^>]*>)[Vv]?\d+(?:\.\d+)+(?=</a-tag>)',
+                        lambda m:m[1]+SCRIPT_VERSION,data,count=1)
             marker=f'<a-menu-item key="{base}xui/inbounds">'.encode()
             item=f'<a-menu-item key="{api}"><a-icon type="global"></a-icon><span>NaiveProxy</span></a-menu-item>'.encode()
             item+=f'<a-menu-item key="{base}xui/maintenance"><a-icon type="tool"></a-icon><span>核心升级与证书管理</span></a-menu-item>'.encode()
