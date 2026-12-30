@@ -23,7 +23,18 @@ fetch(){
  fi
 }
 readconf(){
+ listen=127.0.0.1
  read -r domain port path inner < "$conf/settings"
+ if [[ -f /var/lib/yg-naive/entry-live.json ]]; then
+  read -r port path listen < <(runuser -u ygnaive -- /usr/bin/python3 -I - <<'READENTRY'
+import ipaddress,json,re
+with open('/var/lib/yg-naive/entry-live.json') as f:v=json.load(f)
+ip=ipaddress.ip_address(v['webListen'] or '127.0.0.1')
+path=re.fullmatch(r'/([a-zA-Z0-9_-]{1,64})/',v['webBasePath']).group(1)
+print(int(v['webPort']),path,{'0.0.0.0':'127.0.0.1','::':'[::1]'}.get(str(ip),'['+str(ip)+']' if ip.version==6 else ip))
+READENTRY
+  )
+ fi
 }
 checkdomain(){
  [[ $domain =~ ^([a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}$ ]] || { echo '请填写小写域名';exit 1; }
@@ -118,7 +129,7 @@ UNIT
 }
 health(){
  for n in {1..20};do
-  if curl -fsS --noproxy '*' --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/$path/" -o "$tmp/page" 2>/dev/null && grep -iq '<html' "$tmp/page";then
+  if curl -fsS --noproxy '*' --resolve "$domain:$port:${listen:-127.0.0.1}" "https://$domain:$port/$path/" -o "$tmp/page" 2>/dev/null && grep -iq '<html' "$tmp/page";then
    echo "面板地址 https://$domain:$port/$path/";return
   fi
   sleep 1
@@ -247,6 +258,119 @@ lock=asyncio.Lock()
 domain=r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
 def check(ok,msg):
     if not ok: raise ValueError(msg)
+
+from urllib.parse import urlencode
+import subprocess
+internal=base
+certdir=Path('/etc/xui-naive/certs')
+live,draft,trial=[DATA/('entry-'+i+'.json') for i in ('live','draft','trial')]
+initial=dict(webListen='',webPort=int(port),webBasePath=base,webCertFile=str(certdir/(host+'.crt')),webKeyFile=str(certdir/(host+'.key')))
+def load_entry(f,other):
+    return json.loads(f.read_text()) if f.is_file() else other
+def store_entry(f,obj):
+    tmp=f.with_suffix('.tmp')
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(f)
+def validate_entry(v):
+    addr=v['webListen']
+    if addr:
+        check('%' not in addr and not ipaddress.ip_address(addr).is_multicast,'请填写本机 IP，留空监听所有 IPv4 地址')
+    check(1<=v['webPort']<=65535 and v['webPort']!=urlsplit(target).port,'面板端口无效或与内部服务冲突')
+    check(re.fullmatch(r'/[A-Za-z0-9_-]{1,64}/',v['webBasePath']),'根路径请使用 /名称/，名称为 1–64 位英文、数字、横线或下划线')
+    for k in ('webCertFile','webKeyFile'):
+        f=Path(v[k])
+        check(f.parent==certdir and not f.is_symlink() and f.is_file() and os.access(f,os.R_OK),'证书和密钥须为 '+str(certdir)+'/ 下可读的普通文件')
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:ctx.load_cert_chain(v['webCertFile'],v['webKeyFile'],password=lambda:'')
+    except (OSError,ValueError):raise ValueError('证书链与私钥不匹配，或证书格式不正确')
+    crt=v['webCertFile']
+    check(subprocess.run(['openssl','verify','-purpose','sslserver','-verify_hostname',host,'-untrusted',crt,crt],stdout=-3,stderr=-3,timeout=5).returncode==0,'证书不受信任、已过期或域名不匹配')
+    return ctx
+def preflight(v):
+    validate_entry(v)
+    ip=v['webListen'] or '0.0.0.0'
+    if v['webPort']==current['webPort'] and ip==(current['webListen'] or '0.0.0.0'):return
+    try:
+        with socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET) as sock:
+            sock.bind((ip,0 if v['webPort']==current['webPort'] else v['webPort']))
+    except OSError:raise ValueError('监听 IP 不属于本机或端口已占用')
+def choose_entry():
+    global current,base,port,authority,origin,trying
+    current=load_entry(live,initial)
+    trying=False
+    if trial.exists():
+        try:
+            v=load_entry(trial,None)
+            trial.unlink(missing_ok=True)
+            preflight(v)
+            current=v
+            trying=True
+        except Exception:
+            draft.unlink(missing_ok=True)
+            trial.unlink(missing_ok=True)
+    base=current['webBasePath'];port=str(current['webPort'])
+    authority=host+(':'+port if port!='443' else '')
+    origin='https://'+authority
+async def relaunch(delay=1):
+    await asyncio.sleep(delay)
+    async with lock:
+        for i in list(processes):await stop(i)
+        os.execv(sys.executable,[sys.executable,'-I',*sys.argv])
+async def rollback_watch():
+    await asyncio.sleep(120)
+    if trying:
+        draft.unlink(missing_ok=True)
+        await relaunch(0)
+def confirm_entry():
+    global trying
+    if trying:
+        store_entry(live,current)
+        draft.unlink(missing_ok=True)
+        trying=False
+async def settings_api(r,action):
+    if r.method!='POST':raise web.HTTPMethodNotAllowed(r.method,['POST'])
+    if action!='all' and r.headers.get('Origin')!=origin:raise web.HTTPForbidden()
+    session=r.app['http']
+    cookies={'Cookie':r.headers.get('Cookie','')}
+    endpoint=target+internal+'xui/setting/'
+    async with session.post(endpoint+'all',headers=cookies,allow_redirects=False) as reply:
+        if reply.status!=200 or reply.content_type!='application/json':raise web.HTTPForbidden()
+        info=await reply.json()
+        if info.get('success') is not True:raise web.HTTPForbidden()
+    def result(ok,msg):
+        return web.json_response(dict(success=ok,msg=msg),headers={'Cache-Control':'no-store'})
+    async with lock:
+        if action=='all':
+            confirm_entry()
+            info['obj'].update(load_entry(draft,current))
+            return web.json_response(info,headers={'Cache-Control':'no-store'})
+        if trial.exists():return result(False,'正在切换入口，请稍候')
+        try:
+            if action=='update':
+                fields=dict(await r.post())
+                v={k:fields[k].strip() for k in initial}
+                v['webPort']=int(v['webPort'])
+                preflight(v)
+                # The upstream panel always stays on its private listener.
+                fields.update(webListen='127.0.0.1',webPort=str(urlsplit(target).port),webBasePath=internal,webCertFile='',webKeyFile='')
+                async with session.post(endpoint+'update',headers=cookies,data=fields,allow_redirects=False) as reply:
+                    parsed=await reply.json()
+                    if not parsed.get('success'):return web.json_response(parsed)
+                if v==current:draft.unlink(missing_ok=True)
+                else:store_entry(draft,v)
+                return result(True,'配置已保存，重启面板后生效')
+            v=load_entry(draft,current)
+            preflight(v)
+            async with session.post(endpoint+'restartPanel',headers=cookies,allow_redirects=False) as reply:
+                parsed=await reply.json()
+                if not parsed.get('success'):return web.json_response(parsed)
+            if v!=current:
+                store_entry(trial,v)
+                asyncio.create_task(relaunch())
+            return result(True,'正在重启面板')
+        except (ValueError,KeyError,OSError) as exc:
+            return result(False,'无法保存或应用设置：'+str(exc)[:160])
+
 
 def validate(d):
     check(re.fullmatch(domain,d['host']),'请填写有效域名')
@@ -386,10 +510,9 @@ async def route(r):
     path=r.path
     if r.method not in ('HEAD','GET') and r.headers.get('Origin',origin)!=origin: raise web.HTTPForbidden()
     if path==base.rstrip('/'):raise web.HTTPFound(base)
-    if path==base+'xui/setting/update':
-        fields=await r.post()
-        if not fields or any(str(fields.get(k,''))!=v for k,v in dict(webListen='127.0.0.1',webPort=str(urlsplit(target).port),webBasePath=base,webCertFile='',webKeyFile='').items()):
-            return web.json_response(dict(success=False,msg='请使用服务器 x-ui 菜单 4 更改面板入口'))
+    if not r.raw_path.startswith(base) or '//' in path or '..' in path.split('/') or '%' in path:raise web.HTTPNotFound()
+    if path in [base+'xui/setting/'+name for name in ('all','update','restartPanel')]:
+        return await settings_api(r,path.rsplit('/',1)[1])
     if path.startswith(base+'sub/'):
         root=Path('/etc/xui-naive/sub')
         fmt=path.split('/')[-1]
@@ -399,7 +522,7 @@ async def route(r):
     api=base+'xui/naive' 
     session=r.app['http']
     if path in (api,api+'/api'):
-        async with session.post(target+base+'xui/inbound/list',headers={'Cookie':r.headers.get('Cookie','')},allow_redirects=False) as res:
+        async with session.post(target+internal+'xui/inbound/list',headers={'Cookie':r.headers.get('Cookie','')},allow_redirects=False) as res:
             if res.status!=200 or res.content_type!='application/json' or (await res.json()).get('success') is not True:
                 raise web.HTTPForbidden(text='请先登录原面板')
         headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'}
@@ -413,8 +536,12 @@ async def route(r):
     skip={'host','connection','content-length','transfer-encoding','accept-encoding','upgrade','proxy-authorization'}
     h={k:v for k,v in r.headers.items() if k.lower() not in skip}
     h['Accept-Encoding']='identity'
-    async with session.request(r.method,URL(target+r.raw_path,encoded=True),headers=h,data=await r.read(),allow_redirects=False) as res:
+    async with session.request(r.method,URL(target+internal+r.raw_path[len(base):],encoded=True),headers=h,data=await r.read(),allow_redirects=False) as res:
         data=await res.read()
+        if res.content_type=='text/html' and base!=internal:
+            for prefix in (b'"',b"'",b'`'):
+                data=data.replace(prefix+internal.encode(),prefix+base.encode())
+                data=data.replace(prefix+internal.replace('/',r'\/').encode(),prefix+base.replace('/',r'\/').encode())
         if res.content_type=='text/html' and path.startswith(base+'xui/'):
             marker=f'<a-menu-item key="{base}xui/inbounds">'.encode()
             item=f'<a-menu-item key="{api}"><a-icon type="global"></a-icon><span>NaiveProxy</span></a-menu-item>'.encode()
@@ -426,22 +553,26 @@ async def route(r):
                 data=data.replace('添加节点</a-button>'.encode(),('添加节点</a-button><a-button href="'+api+'">NaiveProxy</a-button>').encode(),1)
             if path==base+'xui/setting':
                 text=data.decode()
-                text=re.sub(r'<setting-list-item [^>]+?v-model(?:\.number)?="allSetting\.web(?:Listen|Port|BasePath|CertFile|KeyFile)"></setting-list-item>','',text)
-                text=re.sub(r'(<setting-list-item type="textarea" title="自定义配置模版" desc=").*?("(\s+)v-model="allSetting.xrayTemplateConfig")',r'\1配置 Xray 路由与出站，入口设置请用服务器菜单 4。\2',text,flags=re.S)
-                note=f'<div style="background:white;padding:22px"><h3>HTTPS 面板入口</h3><p>{origin}{base}</p><p>登录端口和路径由 HTTPS 管理服务统一维护。在服务器运行 sudo x-ui，选择 4 修改，选择 10 管理证书。</p><p>已启用独立证书目录。节点可使用 /etc/xui-naive/certs/{host}.crt 与 /etc/xui-naive/certs/{host}.key</p></div>'
-                text=re.sub(r'<a-list item-layout="horizontal" style="background: white">\s*</a-list>',lambda _:note,text,count=1)
+                text=re.sub(r'(<setting-list-item type="textarea" title="自定义配置模版" desc=").*?("(\s+)v-model="allSetting.xrayTemplateConfig")',r'\1配置 Xray 路由与出站。\2',text,flags=re.S)
+                text=text.replace('/root/ygkkkca/cert.crt',initial['webCertFile']).replace('/root/ygkkkca/private.key',initial['webKeyFile'])
+                text=text.replace('默认留空监听所有 IP','留空监听所有 IPv4 地址').replace('登录地址：IP地址 或者 证书域名:端口/abc/',f'当前入口：{origin}{base}。更改后请在 120 秒内登录并打开面板设置，否则自动恢复。')
+                text=text.replace("async restartPanel() {","async restartPanel() { const dest='https://'+location.hostname+':'+this.allSetting.webPort+this.allSetting.webBasePath;")
+                text=re.sub("content: '确定要重启面板吗？[^']+'","content: '重启后将打开 '+dest+' 。入口变更后，请在 120 秒内登录并打开面板设置，否则自动恢复原入口。'",text)
+                text=text.replace('location.reload();',"location.assign(dest+'xui/setting');")
                 data=text.encode()
         out=web.Response(body=data,status=res.status)
         for k,v in res.headers.items():
             if k.lower() not in skip|{'content-encoding','etag'}:
                 if k.lower()=='set-cookie':
+                    v=v.replace('Path='+internal,'Path='+base)
                     v+='; Secure; HttpOnly; SameSite=Lax'
-                out.headers.add(k,v.replace(target,origin) if k.lower()=='location' else v)
+                out.headers.add(k,v.replace(target,origin).replace(internal,base,1) if k.lower()=='location' else v)
         out.headers['X-Frame-Options']='DENY'
         out.headers['Referrer-Policy']='no-referrer'
         return out
 
 async def start(app):
+    if trying:app["timer"]=asyncio.create_task(rollback_watch())
     app['http']=ClientSession(cookie_jar=DummyCookieJar(),trust_env=False)
     for i,d in nodes.items():
         try: await apply(i,d)
@@ -452,13 +583,14 @@ async def close(app):
     for i in list(processes): await stop(i)
 
 if __name__=='__main__':
+    choose_entry()
     app=web.Application(client_max_size=64*1024**2)
     app.router.add_route('*','/{tail:.*}',route)
     app.on_startup.append(start)
     app.on_cleanup.append(close)
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain('/etc/xui-naive/certs/'+host+'.crt','/etc/xui-naive/certs/'+host+'.key')
-    web.run_app(app,host='0.0.0.0',port=int(port),ssl_context=ctx,access_log=None)
+    ctx.load_cert_chain(current['webCertFile'],current['webKeyFile'],password=lambda:'')
+    web.run_app(app,host=current['webListen'] or '0.0.0.0',port=int(port),ssl_context=ctx,access_log=None)
 
 MANAGER
  cat > "$tmp/ui.html" <<'UIHTML'
@@ -648,7 +780,7 @@ subscriptions(){
 }
 manage(){
  readconf
- echo '1. 修改用户名密码   2. 修改面板端口与登录路径   3. 重置入口为随机路径'
+ echo '1. 修改用户名密码   2. 修改端口和路径   3. 随机路径（2、3 均恢复默认监听和域名证书）'
  read -rp '选择 ' option
  case $option in
   1) credentials;;
@@ -660,7 +792,16 @@ manage(){
  echo "备份 $b"
  systemctl stop yg-naive x-ui
  cp -a "$db" "$conf/settings" /etc/systemd/system/yg-naive.service "$b/"
+ if [[ $option != 1 ]]; then
+   listen=127.0.0.1
+   for f in /var/lib/yg-naive/entry-{live,draft,trial}.json;do
+    if [[ -f $f ]];then mv "$f" "$b/";fi
+   done
+ fi
  if ! (set -e; configure);then
+   for f in "$b"/entry-*.json;do
+    if [[ -f $f ]];then cp -a "$f" /var/lib/yg-naive/;fi
+   done
    systemctl stop yg-naive x-ui
    cp -a "$b/x-ui-yg.db" "$db"
    cp -a "$b/settings" "$conf/"
