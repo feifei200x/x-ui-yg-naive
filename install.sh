@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# x-ui-yg + NaiveProxy | feifei200x | v1.0
+# x-ui-yg + NaiveProxy | feifei200x | v1.1
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -52,6 +52,7 @@ certs(){
  if ! cmp -s "$live/fullchain.pem" "$conf/certs/$domain.crt" || ! cmp -s "$live/privkey.pem" "$conf/certs/$domain.key";then
    install -m640 -g ygncert "$live/fullchain.pem" "$conf/certs/$domain.crt"
    install -m640 -g ygncert "$live/privkey.pem" "$conf/certs/$domain.key"
+   if systemctl is-active --quiet x-ui;then systemctl restart x-ui;fi
    if systemctl is-active --quiet yg-naive;then systemctl restart yg-naive;fi
  fi
  mkdir -p /etc/letsencrypt/renewal-hooks/deploy
@@ -235,6 +236,309 @@ UNIT
  echo '安装完成，使用 sudo x-ui 管理'
 }
 resources(){
+ cat > "$tmp/maint.py" <<'MAINTEND'
+import os,sys,socket,subprocess as sp,platform,json,re,hashlib,zipfile,time,tempfile,shutil,stat,pwd,threading,urllib.request,ssl
+from pathlib import Path as P
+from concurrent.futures import ThreadPoolExecutor
+base=P('/opt/yg-naive')
+app=P('/usr/local/x-ui')
+state=P('/var/lib/yg-maint')
+sock='/run/yg-maint/control'
+arch={'x86_64':'amd64','aarch64':'arm64'}[platform.machine()]
+bins={'xray':app/('bin/xray-linux-'+arch),'caddy':base/'caddy'}
+units={'xray':'x-ui','caddy':'yg-naive'}
+accounts={'xray':'ygcore','caddy':'ygnaive'}
+builder='ygbuild'
+build=P('/var/cache/yg-build')
+go=build/'go/bin/go'
+actions=('check','backup','xray','caddy','all','go','renew','test','back-xray','back-caddy','validate')
+lock=threading.Lock()
+status={'busy':False,'message':'点击检查版本，获取上游更新信息','local':{},'latest':{},'back':{}}
+class Failure(Exception):pass
+def need(ok,msg):
+    if not ok:raise Failure(msg)
+def run(*args,user=None,cwd='/',timeout=30,env=None):
+    options={}
+    if user:
+        u=pwd.getpwnam(user)
+        options=dict(user=u.pw_uid,group=u.pw_gid,extra_groups=os.getgrouplist(user,u.pw_gid))
+    e=dict(PATH='/usr/local/bin:/usr/bin:/bin',HOME=str(build) if user==builder else '/tmp',LANG='C.UTF-8')
+    e.update(env or {})
+    r=sp.run(args,**options,cwd=cwd,env=e,timeout=timeout,stdout=sp.PIPE,stderr=sp.DEVNULL,stdin=sp.DEVNULL)
+    need(not r.returncode,P(args[0]).name+' 执行失败')
+    return r.stdout.decode(errors='replace').strip()
+def read(url):
+    with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'yg-maint'}),timeout=20) as r:
+        return json.load(r)
+def get(url,dest,digest):
+    need(re.fullmatch('[0-9a-f]{64}',digest),'缺少可信 SHA256，已停止')
+    with urllib.request.urlopen(url,timeout=120) as r,dest.open('xb') as f:
+        h=hashlib.sha256()
+        while True:
+            b=r.read(1048576)
+            if not b:break
+            h.update(b);f.write(b)
+    need(h.hexdigest()==digest,'下载校验失败')
+def release(version=''):
+    return read('https://api.github.com/repos/XTLS/Xray-core/releases/'+('tags/'+version if version else 'latest'))
+def gofile():
+    return next(f for r in read('https://go.dev/dl/?mode=json') if r['stable'] for f in r['files'] if f['os']=='linux' and f['arch']==arch and f['kind']=='archive')
+def remote(k):
+    if k=='go':return gofile()['version']
+    if k=='xray':return release()['tag_name']
+    if k=='caddy':return read('https://proxy.golang.org/github.com/caddyserver/caddy/v2/@latest')['Version']
+    try:return read('https://proxy.golang.org/github.com/klzgrad/forwardproxy/@v/naive.info')['Version']
+    except Exception:
+        commit=read('https://api.github.com/repos/klzgrad/forwardproxy/commits/naive')
+        return commit['sha'][:12]
+def fallback(fn):
+    try:return fn()
+    except Exception:return '未获取'
+def check():
+    with ThreadPoolExecutor(4) as pool:
+        keys=['xray','caddy','plugin','go']
+        status['latest']=dict(zip(keys,pool.map(lambda k:fallback(lambda:remote(k)),keys)))
+def localver(k,f):
+    v=run(f,'version',user=accounts[k]).split()
+    return 'v'+v[1].lstrip('v') if k=='xray' else v[0]
+def domain():return P('/etc/xui-naive/settings').read_text().split()[0]
+def inspect():
+    d={k:fallback(lambda:localver(k,f)) for k,f in bins.items()}
+    info=fallback(lambda:run(bins['caddy'],'build-info',user='ygnaive'))
+    m=re.search(r'github.com/klzgrad/forwardproxy\s+(v[^\s]+)',info)
+    d['plugin']=m[1] if m else '预编译版未标明'
+    d['go']=fallback(lambda:run(go,'version',user=builder).split()[2]) if go.exists() else '未安装专用工具链'
+    d['compiler']=info.splitlines()[0].split()[-1] if info else '未知'
+    def cert():
+        path='/etc/xui-naive/certs/'+domain()+'.crt'
+        expires=ssl.cert_time_to_seconds(ssl._ssl._test_decode_cert(path)['notAfter'])
+        return time.strftime('%Y-%m-%d',time.gmtime(expires))+' UTC · 剩余 '+str(int((expires-time.time())//86400))+' 天'
+    d['cert']=fallback(cert)
+    d['timer']='运行中' if fallback(lambda:run('systemctl','is-active','certbot.timer'))=='active' else '未确认运行'
+    status['at']=time.time()
+    status['local']=d
+    status['back']={k:(fallback(lambda:localver(k,state/k)) if (state/k).exists() else '无') for k in bins}
+def progress(s):status['message']=s
+def installgo(tmp):
+    progress('下载并校验 Go 专用工具链')
+    item=gofile()
+    if go.exists() and fallback(lambda:run(go,'version',user=builder).split()[2])==item['version']:return
+    archive=tmp.parent/'go.tgz'
+    get('https://go.dev/dl/'+item['filename'],archive,item['sha256'])
+    archive.chmod(0o644)
+    run('tar','-xzf',archive,'-C',tmp,user=builder,timeout=150)
+    need(run(tmp/'go/bin/go','version',user=builder).split()[2]==item['version'],'Go 版本不符')
+    run('rm','-rf',build/'old',user=builder)
+    if (build/'go').exists():(build/'go').rename(build/'old')
+    (tmp/'go').rename(build/'go')
+def compile_caddy(tmp):
+    installgo(tmp)
+    env=dict(PATH=str(go.parent)+':/usr/bin:/bin',GOBIN=str(tmp),GOMAXPROCS='2',GOFLAGS='-p=2',GOTOOLCHAIN='local',CGO_ENABLED='0')
+    def g(*args):return run(*args,user=builder,cwd=tmp,env=env,timeout=1800)
+    progress('解析 Caddy 和 NaiveProxy 插件版本')
+    v=remote('caddy')
+    p=g(go,'list','-m','-f','{{.Version}}','github.com/klzgrad/forwardproxy@naive')
+    status['latest']={**status['latest'],'plugin':p,'caddy':v}
+    progress('安装 xcaddy 并在线编译，首次可能需要数分钟')
+    g(go,'install','github.com/caddyserver/xcaddy/cmd/xcaddy@latest')
+    g(tmp/'xcaddy','build',v,'--output',tmp/'caddy','--with','github.com/caddyserver/forwardproxy=github.com/klzgrad/forwardproxy@'+p)
+    need(localver('caddy',tmp/'caddy')==v and p in run(tmp/'caddy','build-info',user='ygnaive'),'编译版本不匹配')
+def xdownload(tmp,version):
+    progress('下载并校验 Xray 官方发行包')
+    r=release(version)
+    name='Xray-linux-'+('64' if arch=='amd64' else 'arm64-v8a')+'.zip'
+    asset=next(a for a in r['assets'] if a['name']==name)
+    get(asset['browser_download_url'],tmp/name,(asset.get('digest') or '').removeprefix('sha256:'))
+    f=tmp/'xray'
+    with zipfile.ZipFile(tmp/name) as z:f.write_bytes(z.read('xray'))
+    f.chmod(0o755)
+    need(localver('xray',f)==r['tag_name'],'Xray 版本不匹配')
+
+def validate(k,f):
+    progress('验证 '+k+' 核心及现有配置')
+    if k=='xray':
+        run(f,'run','-test','-config','bin/config.json',cwd=app,user='ygcore',env={'XRAY_LOCATION_ASSET':str(app/'bin')})
+    else:
+        need('http.handlers.forward_proxy' in run(f,'list-modules',user='ygnaive').splitlines(),'缺少 forward_proxy')
+        for cfg in P('/var/lib/yg-naive').glob('*.Caddyfile'):
+            if re.fullmatch('[a-f0-9]{20}',cfg.stem):
+                run(f,'validate','--config',cfg,'--adapter','caddyfile',user='ygnaive',env={'HOME':'/var/lib/yg-naive'})
+def copyfile(src,dst):
+    fd=os.open(src,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as inp:
+        st=os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and 0<st.st_size<400000000,'核心文件异常')
+        with tempfile.NamedTemporaryFile(dir=dst.parent,delete=False) as out:
+            shutil.copyfileobj(inp,out)
+            os.fchmod(out.fileno(),0o755)
+        os.replace(out.name,dst)
+def replace(k,src):
+    if k=='caddy':copyfile(src,bins[k])
+    else:
+        run('/usr/bin/python3','-I','-c',"""import tempfile,os,shutil,sys
+with tempfile.NamedTemporaryFile(dir='bin',delete=False) as f:
+    with open(sys.argv[1],'rb') as s:shutil.copyfileobj(s,f)
+    os.fchmod(f.fileno(),0o755)
+os.replace(f.name,sys.argv[2])""",src,bins[k],user='ygcore',cwd=app)
+def healthy(k):
+    run('systemctl','is-active',units[k])
+    if k=='caddy':
+        run('/usr/bin/x-ui','check',timeout=35)
+        nodes=json.loads(run('cat','/var/lib/yg-naive/nodes.json',user='ygnaive')) if P('/var/lib/yg-naive/nodes.json').exists() else {}
+        expected=sum(bool(n.get('enabled')) for n in nodes.values())
+        if expected:
+            pids=run('pgrep','-u','ygnaive','-x','caddy').split()
+            need(sum(os.path.samefile('/proc/'+p+'/exe',bins[k]) for p in pids)>=expected,'部分节点未恢复')
+    else:
+        need(any(os.path.samefile('/proc/'+p+'/exe',bins[k]) for p in run('pgrep','-u','ygcore','-f','bin/xray-linux-').split()),'Xray 进程未就绪')
+def swap(keys,tmp):
+    done=[]
+    for k in keys:
+        validate(k,tmp/k)
+        copyfile(bins[k],tmp/(k+'.prev'))
+    try:
+        for k in keys:
+            progress('正在切换 '+k+' 并检查服务')
+            replace(k,tmp/k);done.append(k)
+            run('systemctl','restart',units[k],timeout=120)
+            time.sleep(5)
+            healthy(k)
+        for k in keys:copyfile(tmp/(k+'.prev'),state/k)
+    except Exception:
+        failed=[]
+        for k in reversed(done):
+            try:
+                replace(k,tmp/(k+'.prev'))
+                run('systemctl','restart',units[k],timeout=120)
+                time.sleep(5);healthy(k)
+            except Exception:failed.append(k)
+        need(not failed,'恢复未通过，请立即检查 '+','.join(failed))
+        raise Failure('切换失败，已恢复原核心')
+def job(op,ver):
+    try:
+        inspect()
+        if op=='check':
+            check()
+            need('未获取' not in status['latest'].values(),'部分上游查询失败，请稍后重试')
+        elif op in ('renew','test'):
+            progress('Certbot 正在检查 '+domain())
+            args=['certbot','renew','--cert-name',domain(),'--non-interactive']
+            run(*args,*(['--dry-run'] if op=='test' else []),timeout=480)
+            if op=='renew':run('/usr/bin/x-ui','cert',timeout=120)
+        elif op in ('backup','validate'):
+            for k,f in bins.items():
+                if op=='backup':copyfile(f,state/k)
+                else:validate(k,f)
+        else:
+            with tempfile.TemporaryDirectory(dir=state) as t:
+                tmp=P(t);tmp.chmod(0o755)
+                keys=[]
+                if op.startswith('back-'):
+                    k=op[5:];need((state/k).exists(),'暂无可用备份')
+                    copyfile(state/k,tmp/k);keys.append(k)
+                if op in ('xray','all'):
+                    if ver or remote('xray')!=status['local']['xray']:
+                        xdownload(tmp,ver);keys.append('xray')
+                if op in ('go','caddy','all'):
+                    if op!='all' or any(remote(k)!=status['local'][k] for k in ('caddy','plugin')) or remote('go')!=status['local']['compiler']:
+                        work=tmp/'work';work.mkdir();shutil.chown(work,user=builder);work.chmod(0o755)
+                        if op=='go':installgo(work)
+                        else:
+                            compile_caddy(work);copyfile(work/'caddy',tmp/'caddy');keys.append('caddy')
+                if keys:swap(keys,tmp)
+                elif op!='go':
+                    progress('已是最新版本，无需替换');return
+        progress({'test':'续期演练通过，未替换证书','renew':'已按有效期检查续期，未到期时保留原证书','backup':'已保存两项核心备份','check':'版本检查完成','validate':'配置验证通过'}.get(op,'操作完成'))
+    except Exception as e:
+        progress(status['message']+' · '+(str(e) if isinstance(e,Failure) else type(e).__name__)+'，请检查网络和服务日志')
+    finally:
+        try:inspect()
+        finally:status['busy']=False
+def handle(msg):
+    action=msg['action'];ver=msg.get('version','')
+    need(action in actions+('status',) and isinstance(ver,str) and (not ver or action=='xray' and re.fullmatch(r'v[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}',ver)),'操作或版本格式错误')
+    if action=='status' and not status['busy'] and time.time()-status.get('at',0)>60:inspect()
+    if action!='status':
+        need(not status['busy'],'已有维护任务运行中')
+        status.update(busy=True,message='正在执行 '+action)
+        threading.Thread(target=job,args=(action,ver)).start()
+    return status
+def serve():
+    P(sock).unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(sock);shutil.chown(sock,group='ygnaive');os.chmod(sock,0o660);server.listen(8)
+        inspect()
+        while True:
+            c,_=server.accept()
+            with c:
+                c.settimeout(2)
+                try:
+                    try:data=handle(json.loads(c.makefile('rb').readline(512)))
+                    except Exception as e:data={'error':str(e) if isinstance(e,Failure) else '参数无效'}
+                    c.sendall(json.dumps(data).encode())
+                except OSError:pass
+def cli(action,version=''):
+    last=''
+    while True:
+        with socket.socket(socket.AF_UNIX) as c:
+            c.connect(sock);c.sendall(json.dumps(dict(action=action,version=version)).encode()+b'\n')
+            r=json.load(c.makefile())
+        if 'error' in r:sys.exit(r['error'])
+        if r['message']!=last:print(r['message'],flush=True);last=r['message']
+        if not r['busy'] or action=='status':break
+        time.sleep(2);action='status'
+    for k,v in r['local'].items():print(k,v,r['latest'].get(k,''),'备份 '+r['back'][k] if k in r['back'] else '')
+if __name__=='__main__':
+    if sys.argv[1]=='serve':serve()
+    else:cli(*sys.argv[1:])
+MAINTEND
+ cat > "$tmp/maint.html" <<'MAINTEND'
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>核心升级与证书管理</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f0f2f5;color:#253042;font:15px/1.65 system-ui,sans-serif}nav{background:#17212c;color:white;padding:17px 5%;display:flex;gap:24px;align-items:center}a{color:#b8daff;text-decoration:none}main{max-width:1140px;margin:auto;padding:25px 4%}header,section,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}h1{font-size:23px;margin:0 auto 0 0}h2{margin:0;font-size:17px}p,small{color:#697889;margin:5px 0}article{background:white;border-radius:6px;margin:16px 0;overflow:hidden}section{padding:20px;border-bottom:1px solid #edf0f4}section div{flex:1 1 340px;overflow-wrap:anywhere}button,input{border:1px solid #d6dee7;background:white;border-radius:4px;padding:8px 13px;font:inherit;color:#344558}button{cursor:pointer}button:hover{border-color:#1681d6;color:#1681d6}button.primary{background:#1677dc;color:white;border-color:#1677dc}button:disabled{opacity:.52;cursor:default}output{display:block;background:#e5f3ff;padding:12px 18px;border-left:3px solid #1681d6;margin-top:18px}input{width:150px}b{color:#136cb8;font-weight:500}footer{margin-top:18px}
+</style><nav><strong>X-UI</strong><a href="./">系统状态</a><a href="inbounds">节点列表</a><a href="naive">NaiveProxy</a></nav>
+<main><header><h1>核心升级与证书管理</h1><button data-op="check">检查版本</button><button class="primary" data-op="all">升级全部核心</button></header>
+<output role="status">读取本机状态…</output>
+<article>
+<section><div><h2>Xray 核心</h2><p id="xray"></p><small id="bxray"></small></div><input id="ver" aria-label="指定 Xray 版本" placeholder="留空用稳定版"><button data-op="xray">升级 Xray</button><button data-op="back-xray">回退 Xray</button></section>
+<section><div><h2>NaiveProxy · Caddy</h2><p id="caddy"></p><p id="plugin"></p><small id="bcaddy"></small></div><button data-op="caddy">在线编译并升级</button><button data-op="back-caddy">回退 Caddy</button></section>
+<section><div><h2>Go 编译环境</h2><p id="go"></p><small id="compiler"></small></div><button data-op="go">安装或更新 Go</button></section>
+<section><div><h2>域名证书</h2><p id="cert"></p><small id="timer"></small></div><button data-op="test">续期演练</button><button data-op="renew">检查并续期</button></section>
+</article><footer><button data-op="validate">验证现有配置</button><button data-op="backup">备份两个核心</button></footer>
+<p>升级前会验证配置并保存上一版核心。切换失败会尝试恢复。手动备份会覆盖上一份备份。</p><p>指定 Xray 版本请填写 v 开头的三段版本号。全部升级只选稳定版。续期由 Certbot 定时执行，手动检查仅在满足条件时更新。</p></main>
+<script>
+const el=id=>document.getElementById(id),out=document.querySelector('output'),buttons=[...document.querySelectorAll('button')]
+let poll, current
+async function request(action='status',version=''){
+ clearTimeout(poll)
+ buttons.forEach(b=>b.disabled=true)
+ try{
+ const res=await fetch('maintenance/api',{method:'POST',headers:{'Content-Type':'application/json','X-Naive':'1'},body:JSON.stringify({action,version}),signal:AbortSignal.timeout(10000)})
+ if(res.status===403){out.textContent='登录已过期，请从系统状态重新登录';return}
+ if(!res.ok)throw Error()
+ const s=await res.json()
+ if(s.error){out.textContent=s.error;poll=setTimeout(()=>request(),4000);return}
+ current=s
+ out.textContent=(s.busy?'执行中 · ':'')+s.message
+ for(const k of ['xray','caddy','plugin','go']){
+ el(k).textContent=(k==='plugin'?'插件 ':'当前 ')+(s.local[k]||'读取中')+'　 上游 '+(s.latest[k]||'待检查')
+ if(k in s.back)el('b'+k).textContent='可回退版本　'+s.back[k]
+ }
+ el('compiler').textContent='当前 Caddy 编译版本　'+(s.local.compiler||'—')
+ el('cert').textContent=location.hostname+'　'+(s.local.cert||'—')
+ el('timer').textContent='自动续期定时器　'+(s.local.timer||'—')
+ buttons.forEach(b=>b.disabled=s.busy||(b.dataset.op.startsWith('back-')&&s.back[b.dataset.op.slice(5)]==='无'))
+ if(s.busy)poll=setTimeout(()=>request(),2500)
+ }catch{out.textContent='正在重新连接管理服务，请稍候…';poll=setTimeout(()=>request(),4000)}
+}
+for(const b of buttons)b.onclick=()=>{
+ const op=b.dataset.op,v=op==='xray'?el('ver').value.trim():''
+ if(v&&!/^v\d{1,4}\.\d{1,3}\.\d{1,3}$/.test(v)){out.textContent='版本号示例 v26.12.22';return}
+ if(['check','validate'].includes(op)||confirm('确认执行「'+b.textContent+'」'+v+'？'+({backup:'将覆盖两份旧备份。',test:'将联系测试签发服务并临时使用 TCP 80。',go:'仅更新专用编译环境。',renew:'证书变化时将重启相关服务。'}[op]||'可能短暂中断相关节点，切换期间请勿重启服务器。')))request(op,v)
+}
+request()
+</script></html>
+MAINTEND
  cat > "$tmp/manager.py" <<'MANAGER'
 import ssl
 import socket,ipaddress,asyncio, json, os, re, secrets, html, sys
@@ -521,11 +825,27 @@ async def route(r):
         return web.Response(body=(root/fmt).read_bytes(),content_type='text/plain',headers={'Cache-Control':'no-store'})
     api=base+'xui/naive' 
     session=r.app['http']
-    if path in (api,api+'/api'):
+    maint=base+'xui/maintenance'
+    if path in (api,api+'/api',maint,maint+'/api'):
         async with session.post(target+internal+'xui/inbound/list',headers={'Cookie':r.headers.get('Cookie','')},allow_redirects=False) as res:
             if res.status!=200 or res.content_type!='application/json' or (await res.json()).get('success') is not True:
                 raise web.HTTPForbidden(text='请先登录原面板')
         headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'}
+        if path==maint:return web.Response(text=(ROOT/'maint.html').read_text(),content_type='text/html',headers=headers)
+        if path==maint+'/api':
+            if r.method!='POST' or r.headers.get('Origin')!=origin or r.content_type!='application/json' or r.headers.get('X-Naive')!='1':raise web.HTTPForbidden()
+            if not r.content_length or r.content_length>400:raise web.HTTPBadRequest()
+            msg=await r.json()
+            if not isinstance(msg,dict):raise web.HTTPBadRequest()
+            try:
+                reader,writer=await asyncio.open_unix_connection('/run/yg-maint/control')
+                try:
+                    writer.write(json.dumps(msg).encode()+b'\n')
+                    await writer.drain()
+                    result=json.loads(await asyncio.wait_for(reader.read(),8))
+                finally:writer.close()
+                return web.json_response(result,headers=headers)
+            except (OSError,asyncio.TimeoutError):raise web.HTTPServiceUnavailable()
         if path==api: return web.Response(text=(ROOT/'ui.html').read_text(),content_type='text/html',headers=headers)
         if r.method!='POST' or r.headers.get('Origin')!=origin or r.content_type!='application/json' or r.headers.get('X-Naive')!='1':
             raise web.HTTPForbidden()
@@ -561,6 +881,7 @@ function ygShareHost(value) {
         if res.content_type=='text/html' and path.startswith(base+'xui/'):
             marker=f'<a-menu-item key="{base}xui/inbounds">'.encode()
             item=f'<a-menu-item key="{api}"><a-icon type="global"></a-icon><span>NaiveProxy</span></a-menu-item>'.encode()
+            item+=f'<a-menu-item key="{base}xui/maintenance"><a-icon type="tool"></a-icon><span>核心升级与证书管理</span></a-menu-item>'.encode()
             data=data.replace(marker,item+marker)
             if path==base+'xui/inbounds':
                 box='<label style="display:block;margin-top:12px">分享链接（点击全选，请勿外传）<textarea readonly rows="3" spellcheck="false" autocomplete="off" style="display:block;width:100%;padding:6px;word-break:break-all" @click="$event.target.select()" :value="FIELD"></textarea></label>'
@@ -791,6 +1112,30 @@ for fmt in ('base64','sing','clash'):Path(out,fmt).write_text(subscription(fmt))
 SUBPY
  python3 -m py_compile "$tmp/manager.py" "$tmp/export.py"
  install -m644 "$tmp/manager.py" "$tmp/ui.html" "$tmp/template.json" "$tmp/export.py" "$home/"
+ id ygbuild >/dev/null 2>&1 || useradd -r -U -M -d /var/cache/yg-build -s /usr/sbin/nologin ygbuild
+ install -d -m755 -o ygbuild -g ygbuild /var/cache/yg-build
+ install -d -m755 /var/lib/yg-maint
+ python3 -m py_compile "$tmp/maint.py"
+ install -m644 "$tmp/maint.py" "$tmp/maint.html" "$home/"
+ cat >/etc/systemd/system/yg-maint.service <<'UNIT'
+[Unit]
+Description=Local X-UI maintenance
+After=network.target
+[Service]
+RuntimeDirectory=yg-maint
+ExecStart=/usr/bin/python3 -I /opt/yg-naive/maint.py serve
+Restart=on-failure
+RestartSec=3
+PrivateTmp=yes
+NoNewPrivileges=yes
+UMask=0022
+[Install]
+WantedBy=multi-user.target
+UNIT
+ chmod 644 /etc/systemd/system/yg-maint.service
+ systemctl daemon-reload
+ systemctl enable yg-maint
+ systemctl restart yg-maint
 }
 subscriptions(){
  readconf
@@ -859,6 +1204,10 @@ green ' 9. 一键原版 BBR+FQ 加速'
 green '10. 管理 ACME 域名证书'
 green '13. 刷新 IP 配置及参数显示'
 green '14. 脚本说明'
+green '15. 检查及升级 Xray 核心'
+green '16. 编译升级 NaiveProxy 核心与 Go'
+green '17. 一键检查并升级全部核心'
+green '18. 核心备份、回退及配置验证'
 green ' 0. 退出脚本'
 white '~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~'
 echo "系统 $(. /etc/os-release; echo "$PRETTY_NAME")  架构 $(uname -m)  TCP $(sysctl -n net.ipv4.tcp_congestion_control)"
@@ -878,8 +1227,8 @@ case "$answer" in
   read -rp '将停止面板和全部节点，输入 YES 备份并卸载 ' ok
   [[ $ok == YES ]] || exit 0
   b=$(mktemp -d /root/xui-yg-backup-XXXXXXXX)
-  systemctl disable --now yg-naive x-ui
-  for f in /etc/letsencrypt/renewal-hooks/deploy/81-yg-naive /etc/systemd/system/{yg-naive,x-ui}.service /usr/bin/x-ui "$home" "$app" "$conf" /etc/x-ui-yg /var/lib/yg-naive;do
+  systemctl disable --now yg-maint yg-naive x-ui
+  for f in /etc/letsencrypt/renewal-hooks/deploy/81-yg-naive /etc/systemd/system/{yg-naive,x-ui,yg-maint}.service /var/lib/yg-maint /var/cache/yg-build /usr/bin/x-ui "$home" "$app" "$conf" /etc/x-ui-yg /var/lib/yg-naive;do
    if [[ -e $f ]];then mkdir -p "$b$(dirname "$f")";mv -T "$f" "$b$f";fi
   done
   systemctl daemon-reload; echo "保留 Certbot 和备份 $b";;
@@ -890,7 +1239,24 @@ case "$answer" in
  8) journalctl -u x-ui -u yg-naive -n 60 --no-pager;;
  9) read -rp '将修改系统 TCP 拥塞控制和默认队列，继续？[y/N] ' a
    if [[ $a == y ]];then modprobe tcp_bbr; printf '%s\n' net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr > /etc/sysctl.d/91-xui-yg-bbr.conf;sysctl -p /etc/sysctl.d/91-xui-yg-bbr.conf;fi;;
- 10) readconf;certs;certbot certificates --cert-name "$domain";;
+ 10) readconf;certs;certbot certificates --cert-name "$domain"
+     read -rp '1 续期演练  2 检查并续期  回车退出 ' choice
+     case "$choice" in 1) python3 -I "$home/maint.py" test;;2) python3 -I "$home/maint.py" renew;;esac;;
+ 15|16|17|18)
+    ctl(){ python3 -I "$home/maint.py" "$@"; }
+    ctl check
+    version=
+    case "$answer" in
+     15) read -rp '填写 Xray 版本（如 v26.12.22），回车使用最新稳定版 ' version; op=xray;;
+     16) read -rp '1 编译升级 Caddy 和插件  2 安装或更新 Go  回车退出 ' choice
+         case "$choice" in 1) op=caddy;;2) op=go;;*) exit;;esac;;
+     17) op=all;;
+     18) read -rp '1 备份两个核心  2 回退 Xray  3 回退 Caddy  4 验证配置 ' choice
+         case "$choice" in 1) op=backup;;2) op=back-xray;;3) op=back-caddy;;4) op=validate;;*) exit;;esac;;
+    esac
+    read -rp "确认执行 $op $version？切换可能中断节点，备份会覆盖旧备份 [y/N] " yes
+    if [[ $yes == y ]];then ctl "$op" "$version";fi;;
+
  13) exec bash "$self";;
  14) echo 'https://github.com/feifei200x/x-ui-yg-naive  |  上游 https://github.com/yonggekkk/x-ui-yg';;
  0) exit;;
