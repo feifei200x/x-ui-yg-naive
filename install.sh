@@ -428,6 +428,8 @@ async def route(r):
                 text=data.decode()
                 text=re.sub(r'<setting-list-item [^>]+?v-model(?:\.number)?="allSetting\.web(?:Listen|Port|BasePath|CertFile|KeyFile)"></setting-list-item>','',text)
                 text=re.sub(r'(<setting-list-item type="textarea" title="自定义配置模版" desc=").*?("(\s+)v-model="allSetting.xrayTemplateConfig")',r'\1配置 Xray 路由与出站，入口设置请用服务器菜单 4。\2',text,flags=re.S)
+                note=f'<div style="background:white;padding:22px"><h3>HTTPS 面板入口</h3><p>{origin}{base}</p><p>登录端口和路径由 HTTPS 管理服务统一维护。在服务器运行 sudo x-ui，选择 4 修改，选择 10 管理证书。</p><p>已启用独立证书目录。节点可使用 /etc/xui-naive/certs/{host}.crt 与 /etc/xui-naive/certs/{host}.key</p></div>'
+                text=re.sub(r'<a-list item-layout="horizontal" style="background: white">\s*</a-list>',lambda _:note,text,count=1)
                 data=text.encode()
         out=web.Response(body=data,status=res.status)
         for k,v in res.headers.items():
