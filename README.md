@@ -17,6 +17,19 @@ sudo x-ui
 sudo x-ui check
 ```
 
+### 系统依赖检查（v1.3.0）
+
+安装和升级前自动检测系统环境。已安装的旧版可先选择菜单 6 更新，再用菜单 19 检查并补装。已下载新版脚本也可以直接执行以下命令。
+
+```bash
+sudo bash install.sh deps-check  # 仅检查，有缺项时返回非零
+sudo bash install.sh deps        # 检查、补装并复检
+```
+
+安装后可使用 `sudo x-ui deps-check` 或 `sudo x-ui deps`。检查范围包括系统架构、systemd、用户管理及解压工具、Git、OpenSSL、CA 证书、Certbot 和续期定时器、二维码工具、系统 Python 3.9+、SQLite、TLS、aiohttp、yarl 等。Go 和 xcaddy 继续由核心编译流程管理。
+
+依赖齐全时跳过 APT。缺项时使用系统软件源安装所需软件包和关联依赖，不执行全系统升级。若 Ubuntu 找不到软件包，请检查当前版本的 main 和 universe 软件源。系统架构不支持、未使用 systemd 或复检失败时停止，并显示原因。依赖检查不会开启 BBR、修改防火墙或申请证书。
+
 - 保留原编号，移除 3、11、12 及 Argo、WARP、Psiphon 管理和默认 WARP 出站。4 修改账号和入口，5 管理运行状态，6 更新本项目脚本与扩展，7 生成本地订阅快照，8 查看日志，9 配置 BBR，10 管理证书，13 刷新状态，14 查看说明。
 - 从 v1.2.2 起，面板监听 IP 留空时，HTTPS 管理入口默认监听 IPv4 和 IPv6。系统不支持 IPv6 时自动使用 IPv4。升级前请检查 IPv6 防火墙规则。如需仅监听 IPv4，可在面板设置中填写 `0.0.0.0`。指定具体 IP 时只绑定该地址。
 - 原 x-ui 仅监听 127.0.0.1:17501。服务 yg-naive 对外提供 HTTPS，复用原登录会话。网页登录路径与端口请通过菜单 4 修改。默认使用 /etc/letsencrypt/live/域名/，续签后自动复制证书并重启扩展。
