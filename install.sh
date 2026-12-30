@@ -859,6 +859,9 @@ async def route(r):
     async with session.request(r.method,URL(target+internal+r.raw_path[len(base):],encoded=True),headers=h,data=await r.read(),allow_redirects=False) as res:
         data=await res.read()
         if path==base+'assets/js/model/xray.js' and res.status==200:
+            # New TLS forms use the managed certificate pair for this installation.
+            data=data.replace(b'/root/ygkkkca/cert.crt',initial['webCertFile'].encode())
+            data=data.replace(b'/root/ygkkkca/private.key',initial['webKeyFile'].encode())
             # Normalize only share fields, never rewrite the stored inbound.
             start=data.find(b'    genVmessLink(')
             end=data.find(b'    async genLink(',start)
@@ -873,7 +876,7 @@ function ygShareHost(value) {
 }
 """
         if res.content_type=='text/html':
-            data=data.replace(b'/assets/js/model/xray.js?',b'/assets/js/model/xray.js?sharefix=1&')
+            data=data.replace(b'/assets/js/model/xray.js?',b'/assets/js/model/xray.js?certdefaults=1&sharefix=1&')
         if res.content_type=='text/html' and base!=internal:
             for prefix in (b'"',b"'",b'`'):
                 data=data.replace(prefix+internal.encode(),prefix+base.encode())
