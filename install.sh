@@ -563,6 +563,9 @@ function ygShareHost(value) {
             item=f'<a-menu-item key="{api}"><a-icon type="global"></a-icon><span>NaiveProxy</span></a-menu-item>'.encode()
             data=data.replace(marker,item+marker)
             if path==base+'xui/inbounds':
+                box='<label style="display:block;margin-top:12px">分享链接（点击全选，请勿外传）<textarea readonly rows="3" spellcheck="false" autocomplete="off" style="display:block;width:100%;padding:6px;word-break:break-all" @click="$event.target.select()" :value="FIELD"></textarea></label>'
+                for marker,field in ((b'</inbound-info>','infoModal.linkText'),(b'<canvas id="qrCode" style="width: 100%; height: 100%;"></canvas>','qrModal.copyText')):
+                    data=data.replace(marker,marker+box.replace('FIELD',field).encode(),1)
                 data=data.replace(b'<a-select v-model="inbound.protocol"',b'<a-select :value="inbound.protocol" @change="pickProtocol"')
                 data=data.replace(b'[[ p ]]</a-select-option>',b'[[ p ]]</a-select-option><a-select-option value="naiveproxy">NaiveProxy</a-select-option>',1)
                 data=data.replace(b'streamNetworkChange(oldValue) {',b"pickProtocol(v){if(v==='naiveproxy'){location.href='naive?add=1';return}this.inbound.protocol=v},streamNetworkChange(oldValue) {",1)
