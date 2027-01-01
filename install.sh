@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # x-ui-yg + NaiveProxy | feifei200x
-readonly SCRIPT_VERSION=1.3.5
+readonly SCRIPT_VERSION=1.3.6
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -1090,6 +1090,9 @@ def render(i,d):
                 tls_server_name {u.hostname}
             }}
         }}"""
+    # Keep private DoH routing outside generated files and script updates.
+    doh_route=certdir.parent/'doh.route'
+    doh_import=f'import {doh_route}' if p==443 and doh_route.is_file() else ''
     config=DATA/(i+'.Caddyfile')
     config.write_text(f'''{{
     admin off
@@ -1125,6 +1128,7 @@ https://:{p}, https://{h}:{p} {{
     }}
     route {{
         respond /{probe_token} 204
+        {doh_import}
         forward_proxy {{
             basic_auth {d['user']} {d['password']}
             hide_ip
