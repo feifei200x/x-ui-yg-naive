@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # x-ui-yg + NaiveProxy | feifei200x
-readonly SCRIPT_VERSION=1.3.4
+readonly SCRIPT_VERSION=1.3.5
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -205,6 +205,7 @@ scan_dependencies(){
    echo '缺少 Python 模块 aiohttp 或导入失败'
    needed[python3-aiohttp]=1
  fi
+ /usr/bin/python3 -I -c 'import maxminddb' 2>/dev/null || needed[python3-maxminddb]=1
  missing=("${!needed[@]}")
 }
 ensure_dependencies(){
@@ -359,7 +360,57 @@ UNIT
    fi
  fi
 }
+geo_update(){
+ local k month
+ for k in city asn;do
+   for month in $(date -u +%Y-%m) $(date -u -d "$(date -u +%Y-%m-01) -1 day" +%Y-%m);do
+     if curl --proto '=https' --proto-redir '=https' -fsSL --max-time 120 "https://download.db-ip.com/free/dbip-$k-lite-$month.mmdb.gz" -o "$tmp/$k.gz" &&
+        gzip -dc "$tmp/$k.gz" >"$tmp/$k.mmdb" &&
+        /usr/bin/python3 -I -c 'import maxminddb,sys;maxminddb.open_database(sys.argv[1]).close()' "$tmp/$k.mmdb";then
+       install -m644 "$tmp/$k.mmdb" "$home/$k.mmdb.new"
+       mv -f "$home/$k.mmdb.new" "$home/$k.mmdb"
+       echo "DB-IP Lite $k $month"
+       break
+     fi
+   done
+   if [[ ! -s $home/$k.mmdb ]];then echo "本地 $k IP 库暂不可用，可稍后运行 x-ui geo-update";fi
+ done
+}
 resources(){
+ if [[ ! -s $home/city.mmdb || ! -s $home/asn.mmdb ]];then geo_update;fi
+ cat > "$tmp/visits.html" <<'VISITEND'
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>网站访问统计</title>
+<style>
+*{box-sizing:border-box}body{background:#f2f6fa;color:#172e47;font:14px/1.6 system-ui;margin:0}main{max-width:1380px;margin:auto;padding:3vw}header,nav,section{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+a,button{color:#1264aa;text-decoration:none}button{border:1px solid #d5e0ed;background:white;padding:7px 14px;border-radius:8px;cursor:pointer}button.active{background:#145ba3;color:white}article,section>div{background:white;border:1px solid #dce5ef;border-radius:14px;padding:18px;margin:12px 0;overflow:auto}section>div{flex:1;min-width:132px;margin:2px 0;color:#526881}b{display:block;color:#112e4c;font-size:24px}h1{font-size:26px;margin:10px 0}h2{font-size:17px;margin:0 0 8px}small,footer{color:#597088}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:13px;text-align:left}th,td{padding:9px;border-bottom:1px solid #edf2f7;max-width:320px;overflow:hidden;text-overflow:ellipsis}th{color:#60738d;background:#f6f9fd}tr:hover{background:#f1f8ff}#chart{display:flex;align-items:end;gap:5px;height:176px;margin:10px 0;min-width:540px}#chart div{flex:1;text-align:center;font-size:11px;color:#496382}i{display:block;background:linear-gradient(#23b4ae,#176cb8);border-radius:4px 4px 0 0;margin:3px auto;max-width:62px}#notice{color:#ac500c}
+</style><main><header><a href="./">← 返回面板</a><nav><small id="live"></small><button id="refresh">刷新</button></nav></header>
+<h1>网站访问统计</h1><p id="notice"></p><section id="metrics"></section>
+<article><header><h2>每日请求量</h2><nav><button id="week" class="active">7 天</button><button id="month">30 天</button></nav></header><div id="chart"></div><small>北京时间 · 仅统计展示站 GET / HEAD 请求，包含资源和爬虫。独立 IP 不等同于人数。</small></article>
+<article><h2>实时访问 · 最近 100 条</h2><table id="recent"></table></article>
+<article><h2>今日访问最多的 IP</h2><table id="sources"></table></article>
+<footer id="info"></footer><footer>设备、爬虫按浏览器标识推测，异常含错误响应和常见探测路径。归属地和网络组织仅供参考。<a href="https://db-ip.com/" rel="noreferrer">IP Geolocation by DB-IP</a> · CC BY 4.0</footer></main>
+<script>
+const $=id=>document.getElementById(id),el=(tag,value='')=>{let e=document.createElement(tag);e.textContent=value;return e}
+let data,n=7,busy=false
+function bytes(x){return x<1024?x+' B':x<1048576?(x/1024).toFixed(1)+' KiB':(x/1048576).toFixed(2)+' MiB'}
+function table(id,labels,rows){let t=$(id);t.replaceChildren();for(let [i,row] of [labels,...rows].entries()){let tr=el('tr');for(let s of row){let cell=el(i?'td':'th',s);cell.title=s;tr.append(cell)}t.append(tr)}if(!rows.length)t.append(el('caption','暂无访问记录'))}
+function plot(k){n=k;$('week').className=k===7?'active':'';$('month').className=k===30?'active':'';if(!data)return
+let a=Object.entries(data.days).slice(-k),max=Math.max(1,...a.map(x=>x[1][0]));$('chart').replaceChildren()
+for(let [date,[hits,ips]] of a){let d=el('div',hits),bar=el('i');bar.style.height=1+120*hits/max+'px';d.title=date+' · '+ips+' 个 IP';d.append(bar,date.slice(k===7?5:8));$('chart').append(d)}}
+async function load(){if(busy)return;busy=true;try{
+let r=await fetch('visits/api',{cache:'no-store'});if(!r.ok)throw Error();data=await r.json()
+let [hits,ips,size,bots,bad]=Object.values(data.days).pop()
+$('metrics').replaceChildren(...['今日请求','独立 IP','响应流量','疑似爬虫','异常请求'].map((s,i)=>{let d=el('div',s);d.append(el('b',[hits,ips,bytes(size),bots,bad][i]));return d}))
+plot(n);table('recent',['时间','站点','访客 IP','地区','网络组织','路径','状态','响应','设备','浏览器','标记'],data.rows.map(([ts,site,ip,loc,isp,path,status,len,dev,ua,bot,bad])=>[ts,site,ip,loc,isp,path,status,bytes(len),dev,ua,[bot?'爬虫':'',bad?'异常':''].filter(Boolean).join(' / ')||'—']))
+table('sources',['地区','网络组织','IP','请求数'],data.sources)
+$('info').textContent='本地存储 '+data.total+' 条 · '+data.mb+' MiB · 最多保留 30 天、5 万条、64 MiB，按现存记录统计'
+$('live').textContent='每 10 秒刷新 · '+new Date().toLocaleTimeString()
+$('notice').textContent=data.geo?'':'本地 IP 库不完整，部分归属地暂不可用'
+}catch{$('notice').textContent='读取失败，请检查面板登录状态或稍后刷新'}finally{busy=false}}
+$('week').onclick=()=>plot(7);$('month').onclick=()=>plot(30);$('refresh').onclick=load;load();setInterval(()=>{if(!document.hidden)load()},10000)
+</script></html>
+VISITEND
+ install -m644 "$tmp/visits.html" "$home/"
  cat > "$tmp/maint.py" <<'MAINTEND'
 import os,sys,socket,subprocess as sp,platform,json,re,hashlib,zipfile,time,tempfile,shutil,stat,pwd,threading,urllib.request,ssl
 from pathlib import Path as P
@@ -913,6 +964,97 @@ def validate(d):
               re.fullmatch(domain,u.hostname or '') and u.hostname!=d['host'] and u.port in (None,443),'请填写其他网站的 HTTPS 地址')
     check(d['tls'] in ('auto','files'),'证书类型错误')
 
+# Only the display handler selects this named log. No raw access log on disk.
+import sqlite3, time, datetime, functools
+from collections import deque
+from contextlib import closing
+from urllib.parse import unquote
+visit_db=DATA/'visits.sqlite'
+pending=deque(maxlen=4096)
+readers=set()
+tz=datetime.timezone(datetime.timedelta(hours=8))
+def day(ts):
+    return datetime.datetime.fromtimestamp(ts,tz).date()
+
+@functools.lru_cache(maxsize=2)
+def geo_reader(kind):
+    try:
+        import maxminddb
+        return maxminddb.open_database(str(ROOT/(kind+'.mmdb')))
+    except Exception:return None
+
+@functools.lru_cache(maxsize=2048)
+def location(ip):
+    def lookup(kind):
+        try:return geo_reader(kind).get(ip) or {}
+        except Exception:return {}
+    def label(obj):
+        names=obj.get('names',{})
+        return names.get('zh-CN') or names.get('en') or obj.get('iso_code','')
+    city,asn=lookup('city'),lookup('asn')
+    region=' · '.join(dict.fromkeys(filter(None,map(label,[city.get('country',{}),*city.get('subdivisions',[]),city.get('city',{})]))))
+    return region or '未知',asn.get('autonomous_system_organization') or '未知'
+
+def visit_row(data,site):
+    if data.get('logger')!='http.log.access.visits':return
+    ip=ipaddress.ip_address(data['ip'])
+    if ip.is_loopback:return
+    path=data['uri']
+    for _ in range(3):path=unquote(path)
+    path=re.split('[?#]',path)[0]
+    if not path.startswith('/') or re.search(r'dns-query|/doh|/sub/|/xui/|%|\\',path,re.I) or path.startswith(base):return
+    path=re.sub('[a-zA-Z0-9_-]{20,}','…',path).encode()[:240].decode(errors='ignore')
+    ua=(data.get('ua') or '')[:600].lower()
+    bot=int(bool(re.search('bot|spider|crawler|slurp|bingpreview|headless',ua)))
+    device='爬虫' if bot else '平板' if 'ipad' in ua else '手机' if re.search('mobile|android|iphone',ua) else '电脑' if re.search('windows|macintosh|x11|linux',ua) else '未知'
+    browser=next((v for k,v in [('edg/','Edge'),('firefox','Firefox'),('chrome','Chrome'),('safari','Safari'),('curl','curl')] if k in ua),'其他')
+    status=int(data['status'])
+    abnormal=int(status>=400 or bool(re.search(r'/\.env|/wp-admin|/\.git|/phpmyadmin',path,re.I)))
+    return (int(time.time()),site,str(ip),path,status,int(data.get('size',0)),device,browser,bot,abnormal)
+
+async def absorb(stream,site):
+    while True:
+        try:line=await stream.readline()
+        except ValueError:continue
+        if not line:break
+        try:
+            row=visit_row(json.loads(line),site)
+            if row:pending.append(row)
+        except Exception:continue
+
+def save_visits(rows):
+    with closing(sqlite3.connect(visit_db)) as db,db:
+        db.execute('pragma max_page_count=16384')
+        db.execute('pragma secure_delete=ON')
+        db.execute('create table if not exists hits(id integer primary key, ts integer, site text, ip text, path text, status integer, size integer, device text, browser text, bot integer, abnormal integer)')
+        db.execute('create index if not exists hits_time on hits(ts)')
+        db.execute('delete from hits where ts < ?', (int(time.time())-30*86400,))
+        db.execute('delete from hits where id <= (select max(id) from hits)-?',(50000-len(rows),))
+        db.executemany('insert into hits values(NULL,?,?,?,?,?,?,?,?,?,?)',rows)
+
+async def flush_visits():
+    last=0
+    while True:
+        if pending or time.monotonic()-last>300 or not last:
+            rows=list(pending)
+            pending.clear()
+            try:await asyncio.to_thread(save_visits,rows)
+            except Exception:print('网站统计写入失败',flush=True)
+            last=time.monotonic()
+        await asyncio.sleep(1)
+
+def report():
+    today=day(time.time())
+    days={str(today-datetime.timedelta(days=n)):[0,0,0,0,0] for n in reversed(range(30))}
+    with closing(sqlite3.connect(visit_db)) as db:
+        for d,*values in db.execute("select date(ts,'unixepoch','+8 hours'),count(*),count(distinct ip),sum(size),sum(bot),sum(abnormal) from hits group by 1"):
+            if d in days:days[d]=values
+        rows=[(datetime.datetime.fromtimestamp(ts,tz).strftime('%m-%d %H:%M:%S'),site,ip,*location(ip),*rest)
+              for ts,site,ip,*rest in db.execute('select ts,site,ip,path,status,size,device,browser,bot,abnormal from hits order by id desc limit 100')]
+        sources=[(*location(ip),ip,count) for ip,count in db.execute("select ip,count(*) from hits where date(ts,'unixepoch','+8 hours')=? group by ip order by 2 desc limit 10",(str(today),))]
+        total=db.execute('select count(*) from hits').fetchone()[0]
+    return dict(days=days,rows=rows,sources=sources,total=total,mb=round(visit_db.stat().st_size/1048576,2),geo=all(geo_reader(k) is not None for k in ('city','asn')))
+
 def render(i,d):
     validate(d)
     folder=DATA/i
@@ -951,6 +1093,9 @@ def render(i,d):
     config=DATA/(i+'.Caddyfile')
     config.write_text(f'''{{
     admin off
+    log default {{
+        exclude http.log.access
+    }}
     servers {{
         protocols {PROTOCOLS[d.get('transport','dual')]}
     }}
@@ -958,6 +1103,26 @@ def render(i,d):
 }}
 https://:{p}, https://{h}:{p} {{
     {tls}
+    log visits {{
+        no_hostname
+        output stdout
+        format filter {{
+            wrap json
+            fields {{
+                request delete
+                resp_headers delete
+            }}
+        }}
+    }}
+    @display {{
+        host {h}
+        method GET HEAD
+        not path /dns-query* /doh* /sub/* {base}*
+        not header Proxy-Authorization *
+        not header Authorization *
+        not header Content-Type application/dns-message*
+        not header Accept *application/dns-message*
+    }}
     route {{
         respond /{probe_token} 204
         forward_proxy {{
@@ -966,6 +1131,10 @@ https://:{p}, https://{h}:{p} {{
             hide_via
             probe_resistance
         }}
+        log_name @display visits
+        log_append @display ip {{remote_host}}
+        log_append @display uri {{http.request.orig_uri.path}}
+        log_append @display ua {{header.User-Agent}}
         {display}
     }}
 }}
@@ -989,7 +1158,10 @@ async def apply(i,d):
         check(await test.wait()==0,'Caddy 校验失败，请检查证书和模块')
     await stop(i)
     if d and d['enabled']:
-        proc=processes[i]=await asyncio.create_subprocess_exec(CADDY,'run',*opts)
+        proc=processes[i]=await asyncio.create_subprocess_exec(CADDY,'run',*opts,stdout=asyncio.subprocess.PIPE)
+        reader=asyncio.create_task(absorb(proc.stdout,d['host']+':'+str(d['port'])))
+        readers.add(reader)
+        reader.add_done_callback(readers.discard)
         await asyncio.sleep(1)
         check(proc.returncode is None,'启动失败，请检查端口或证书')
     elif cfg:
@@ -1061,11 +1233,14 @@ async def route(r):
     api=base+'xui/naive' 
     session=r.app['http']
     maint=base+'xui/maintenance'
-    if path in (api,api+'/api',maint,maint+'/api'):
+    visits=base+'xui/visits'
+    if path in (api,api+'/api',maint,maint+'/api',visits,visits+'/api'):
         async with session.post(target+internal+'xui/inbound/list',headers={'Cookie':r.headers.get('Cookie','')},allow_redirects=False) as res:
             if res.status!=200 or res.content_type!='application/json' or (await res.json()).get('success') is not True:
                 raise web.HTTPForbidden(text='请先登录原面板')
         headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'}
+        if path==visits:return web.Response(text=(ROOT/'visits.html').read_text(),content_type='text/html',headers=headers)
+        if path==visits+'/api':return web.json_response(await asyncio.to_thread(report),headers=headers)
         if path==maint:return web.Response(text=(ROOT/'maint.html').read_text(),content_type='text/html',headers=headers)
         if path==maint+'/api':
             if r.method!='POST' or r.headers.get('Origin')!=origin or r.content_type!='application/json' or r.headers.get('X-Naive')!='1':raise web.HTTPForbidden()
@@ -1123,6 +1298,7 @@ function ygShareHost(value) {
             marker=f'<a-menu-item key="{base}xui/inbounds">'.encode()
             item=f'<a-menu-item key="{api}"><a-icon type="global"></a-icon><span>NaiveProxy</span></a-menu-item>'.encode()
             item+=f'<a-menu-item key="{base}xui/maintenance"><a-icon type="tool"></a-icon><span>核心升级与证书管理</span></a-menu-item>'.encode()
+            item+=f'<a-menu-item key="{visits}"><a-icon type="bar-chart"></a-icon><span>网站访问统计</span></a-menu-item>'.encode()
             data=data.replace(marker,item+marker)
             if path==base+'xui/inbounds':
                 box='<label style="display:block;margin-top:12px">分享链接（点击全选，请勿外传）<textarea readonly rows="3" spellcheck="false" autocomplete="off" style="display:block;width:100%;padding:6px;word-break:break-all" @click="$event.target.select()" :value="FIELD"></textarea></label>'
@@ -1153,6 +1329,7 @@ function ygShareHost(value) {
         return out
 
 async def start(app):
+    app['visits_task']=asyncio.create_task(flush_visits())
     if trying:app["timer"]=asyncio.create_task(rollback_watch())
     app['http']=ClientSession(cookie_jar=DummyCookieJar(),trust_env=False)
     for i,d in nodes.items():
@@ -1162,6 +1339,10 @@ async def start(app):
 async def close(app):
     await app['http'].close()
     for i in list(processes): await stop(i)
+    if readers:await asyncio.gather(*list(readers),return_exceptions=True)
+    app['visits_task'].cancel()
+    await asyncio.gather(app['visits_task'],return_exceptions=True)
+    if pending:await asyncio.to_thread(save_visits,list(pending))
 
 if __name__=='__main__':
     choose_entry()
@@ -1479,6 +1660,7 @@ update_panel(){
 case ${1:-menu} in
  6|update) update_panel;exit;;
  version|--version) echo "X-ui-yg: V$SCRIPT_VERSION";exit;;
+ geo-update) readconf; ensure_dependencies; geo_update; systemctl try-restart yg-naive;exit;;
  deps) ensure_dependencies;exit;;
  deps-check) ensure_dependencies check;exit;;
  install) install_yg;exit;;
