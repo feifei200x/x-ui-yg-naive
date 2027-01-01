@@ -17,7 +17,11 @@ sudo x-ui
 sudo x-ui check
 ```
 
-### 更新脚本和网页扩展（v1.3.3）
+### 更新脚本和网页扩展（v1.3.4）
+
+v1.3.4 修复网页切换 Xray 版本时写入 ZIP 报 `read-only file system` 的问题。安装脚本为面板设置独立工作目录 `/var/cache/xui-switch`，保留主程序目录的只读保护。维护程序校验 Xray 配置时会使用服务所需的证书组权限。
+
+已有安装首次应用这项工作目录修复时会短暂重启 x-ui 和运行中的节点，建议在空闲时更新。已应用相同 `upgrade.conf` 的服务器会跳过这一步。
 
 运行 `sudo x-ui 6` 或 `sudo x-ui update`，也可打开菜单后输入 6。运行 `sudo x-ui version` 查看本机版本。网页系统状态页和终端显示当前安装的脚本版本。此操作不升级 Xray 或 NaiveProxy 核心。
 
