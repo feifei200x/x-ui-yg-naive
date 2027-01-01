@@ -17,6 +17,15 @@ sudo x-ui
 sudo x-ui check
 ```
 
+### 网站访问统计（v1.3.5）
+
+登录 X-UI，选择「网站访问统计」。按北京时间汇总展示站请求、独立 IP、响应字节、疑似爬虫和异常请求，可切换 7 天和 30 天。最近 100 条和今日高频 IP 每 10 秒刷新。统计从启用后开始，包含静态资源，独立 IP 不代表人数。跳转、内嵌网页仅统计本机收到的请求。
+
+- 仅对配置域名进入展示处理的 GET 和 HEAD 计数。排除 CONNECT、代理认证、面板路径、订阅、/dns-query、/doh 和本机回环探测。查询字符串、原始请求头和原始浏览器标识不保存。访问路径中的长标识会被替换。自定义敏感路径应另行排除。
+- 数据仅保存在本机 `/var/lib/yg-naive/visits.sqlite`，包含完整来源 IP。按时间和容量滚动清理，最多 30 天、5 万条、64 MiB 主库。高峰队列满时舍弃最早待写记录。统计基于尚未清理的记录，备份另行管理。
+- [IP Geolocation by DB-IP](https://db-ip.com/) · City Lite 和 ASN Lite，采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可。安装时下载本地库，无需向外发送访客 IP。网络组织是 ASN 注册组织，地区、爬虫和设备均为估计。库下载失败不阻止服务启动。可用 `sudo x-ui geo-update` 更新数据库，会短暂重启网页和 NaiveProxy 服务。
+- 更新已有服务器请用 `sudo x-ui 6`。升级前请备份自行修改的面板程序及生成的 Caddy 配置。
+
 ### 更新脚本和网页扩展（v1.3.4）
 
 v1.3.4 修复网页切换 Xray 版本时写入 ZIP 报 `read-only file system` 的问题。安装脚本为面板设置独立工作目录 `/var/cache/xui-switch`，保留主程序目录的只读保护。维护程序校验 Xray 配置时会使用服务所需的证书组权限。
