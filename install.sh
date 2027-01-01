@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # x-ui-yg + NaiveProxy | feifei200x
-readonly SCRIPT_VERSION=1.3.3
+readonly SCRIPT_VERSION=1.3.4
 # Original x-ui-yg by yonggekkk. Separate HTTPS gateway, no executable patching.
 set -Eeuo pipefail
 umask 077
@@ -326,10 +326,38 @@ UMask=0077
 WantedBy=multi-user.target
 UNIT
  chmod 644 /etc/systemd/system/x-ui.service
+ setup_xray_workspace install
  resources
  install -m755 "$self" /usr/bin/x-ui
  configure
  echo '安装完成，使用 sudo x-ui 管理'
+}
+# Keep the panel binary read-only. The upstream updater writes its ZIP in cwd.
+setup_xray_workspace(){
+ local dir=/etc/systemd/system/x-ui.service.d
+ local file="$dir/yg-xray-workspace.conf" spec="$tmp/workspace.conf"
+ cat > "$spec" <<'UNIT'
+[Service]
+CacheDirectory=xui-switch
+CacheDirectoryMode=0700
+WorkingDirectory=/var/cache/xui-switch
+ExecStartPre=/usr/bin/ln -sfnT /usr/local/x-ui/bin /var/cache/xui-switch/bin
+UNIT
+ # Recognize the identical manual fix without adding a second ExecStartPre.
+ if cmp -s "$spec" "$file" || cmp -s "$spec" "$dir/upgrade.conf";then return 0;fi
+ if [[ -e $file || -L $file ]];then echo "已有自定义配置，停止覆盖 $file";return 1;fi
+ mkdir -p "$dir"
+ install -m644 "$spec" "$file"
+ if [[ $1 == upgrade ]];then
+   echo '应用 Xray 升级目录配置，运行中的节点将短暂重启'
+   if ! systemctl daemon-reload || ! systemctl try-restart x-ui;then
+     echo '应用失败，恢复原服务配置'
+     rm -f "$file"
+     systemctl daemon-reload
+     systemctl restart x-ui
+     return 1
+   fi
+ fi
 }
 resources(){
  cat > "$tmp/maint.py" <<'MAINTEND'
@@ -353,11 +381,15 @@ status={'busy':False,'message':'点击检查版本，获取上游更新信息','
 class Failure(Exception):pass
 def need(ok,msg):
     if not ok:raise Failure(msg)
-def run(*args,user=None,cwd='/',timeout=30,env=None):
+def run(*args,user=None,cwd='/',timeout=30,env=None,cert_access=False):
     options={}
     if user:
         u=pwd.getpwnam(user)
         options=dict(user=u.pw_uid,group=u.pw_gid,extra_groups=os.getgrouplist(user,u.pw_gid))
+        if cert_access:
+            import grp
+            gid=grp.getgrnam('ygncert').gr_gid
+            if gid not in options['extra_groups']:options['extra_groups'].append(gid)
     e=dict(PATH='/usr/local/bin:/usr/bin:/bin',HOME=str(build) if user==builder else '/tmp',LANG='C.UTF-8')
     e.update(env or {})
     r=sp.run(args,**options,cwd=cwd,env=e,timeout=timeout,stdout=sp.PIPE,stderr=sp.DEVNULL,stdin=sp.DEVNULL)
@@ -453,7 +485,7 @@ def xdownload(tmp,version):
 def validate(k,f):
     progress('验证 '+k+' 核心及现有配置')
     if k=='xray':
-        run(f,'run','-test','-config','bin/config.json',cwd=app,user='ygcore',env={'XRAY_LOCATION_ASSET':str(app/'bin')})
+        run(f,'run','-test','-config','bin/config.json',cwd=app,user='ygcore',cert_access=True,env={'XRAY_LOCATION_ASSET':str(app/'bin')})
     else:
         need('http.handlers.forward_proxy' in run(f,'list-modules',user='ygnaive').splitlines(),'缺少 forward_proxy')
         for cfg in P('/var/lib/yg-naive').glob('*.Caddyfile'):
@@ -1453,7 +1485,7 @@ case ${1:-menu} in
  cert) readconf;certs;exit;;
  check) readconf;health;exit;;
  upgrade)
-   ensure_dependencies; readconf; resources; install -m755 "$self" /usr/bin/x-ui.new; mv -f /usr/bin/x-ui.new /usr/bin/x-ui
+   ensure_dependencies; readconf; setup_xray_workspace upgrade; resources; install -m755 "$self" /usr/bin/x-ui.new; mv -f /usr/bin/x-ui.new /usr/bin/x-ui
    systemctl restart yg-naive;health;exit;;
  menu) ;;
  *) exit 2;;
@@ -1500,7 +1532,7 @@ case "$answer" in
   [[ $ok == YES ]] || exit 0
   b=$(mktemp -d /root/xui-yg-backup-XXXXXXXX)
   systemctl disable --now yg-maint yg-naive x-ui
-  for f in /etc/letsencrypt/renewal-hooks/deploy/81-yg-naive /etc/systemd/system/{yg-naive,x-ui,yg-maint}.service /var/lib/yg-maint /var/cache/yg-build /usr/bin/x-ui "$home" "$app" "$conf" /etc/x-ui-yg /var/lib/yg-naive;do
+  for f in /etc/letsencrypt/renewal-hooks/deploy/81-yg-naive /etc/systemd/system/{yg-naive,x-ui,yg-maint}.service /etc/systemd/system/x-ui.service.d/yg-xray-workspace.conf /var/cache/xui-switch /var/lib/yg-maint /var/cache/yg-build /usr/bin/x-ui "$home" "$app" "$conf" /etc/x-ui-yg /var/lib/yg-naive;do
    if [[ -e $f ]];then mkdir -p "$b$(dirname "$f")";mv -T "$f" "$b$f";fi
   done
   systemctl daemon-reload; echo "保留 Certbot 和备份 $b";;
